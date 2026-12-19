@@ -1,4 +1,11 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  setDefaultTimeout,
+  test,
+} from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -16,6 +23,9 @@ const REPO = path.resolve(import.meta.dir, "..");
 const SCRIPT = path.join(REPO, "src/plant.ts");
 const BUNDLE = path.join(REPO, "dist/planted-errors.js");
 const unix = process.platform === "win32" ? test.skip : test;
+
+// Most tests start several runs of Bun, which can take longer than its default of 5 seconds on a busy machine.
+setDefaultTimeout(60_000);
 
 const SOURCE =
   "export const double = (n: number) => n * 2;\nexport const label = (n: number) => `n=${n}`;\n";
@@ -151,7 +161,7 @@ const toolOn = (plants: unknown) => [
 
 // Code that starts another program, writes both process numbers to a file and then hangs.
 const hang = (file: string) =>
-  `await Bun.write(${JSON.stringify(file)}, \`\${process.pid} \${Bun.spawn(["sleep", "60"]).pid}.\`);\nawait Bun.sleep(60_000);\n`;
+  `await Bun.write(${JSON.stringify(file)}, \`\${process.pid} \${Bun.spawn(["sleep", "120"]).pid}.\`);\nawait Bun.sleep(120_000);\n`;
 
 const hanging = (file: string) =>
   TEST.replace('test("doubles", () =>', 'test("doubles", async () =>').replace(
@@ -279,7 +289,7 @@ describe("baseline coverage", () => {
       ["MISSED triples", "0 of 1 plants caught"],
     ]);
     expect(result.error).toContain("Verified lint control");
-  }, 30000);
+  });
 
   test("after the control, only an exit-one diagnostic on the tested path earns credit", () => {
     for (const [status, target] of [
@@ -305,7 +315,7 @@ describe("baseline coverage", () => {
         caught ? "1 of 1 plants caught" : "0 of 1 plants caught",
       );
     }
-  }, 30000);
+  });
 
   test("a silent, misdirected or broken checker cannot earn a score", () => {
     for (const [status, message] of [
@@ -330,18 +340,22 @@ describe("baseline coverage", () => {
     ]) {
       expect(plant(invalid, flag, lint).status).toBe(2);
     }
-  }, 30000);
+  });
 });
 
 describe("plant figures", () => {
   test("the estimate multiplies the figures it prints", () => {
     expect(estimate(0.26, Option.some(0.14), 2, 3)).toBe(
-      "The unchanged copy took 0.3 s, so 2 plants should take about 0.6 s (1 more will not apply). " +
-        "It used 0.1 CPU seconds, so they should use about 0.2.",
+      "The unchanged copy took 0.3 s, so 2 plants, and a last run if one is caught, should take about 0.9 s (1 more will not apply). " +
+        "It used 0.1 CPU seconds, so they should use about 0.3.",
     );
     expect(estimate(0.26, Option.none(), 2, 2)).toBe(
-      "The unchanged copy took 0.3 s, so 2 plants should take about 0.6 s. " +
+      "The unchanged copy took 0.3 s, so 2 plants, and a last run if one is caught, should take about 0.9 s. " +
         "This system counts no CPU time of child processes.",
+    );
+    expect(estimate(3, Option.some(1), 0, 1)).toBe(
+      "The unchanged copy took 3.0 s, so 0 plants should take about 0.0 s (1 more will not apply). " +
+        "It used 1.0 CPU seconds, so they should use about 0.0.",
     );
   });
 
@@ -429,7 +443,7 @@ describe("scoring and copies", () => {
         expect(run.lines[0]).toStartWith("CRASHED hook throws: no test failed");
       }
     }
-  }, 30000);
+  });
 
   test("text that a passing test prints is no failed test, and a file that does not load fails none", () => {
     fs.writeFileSync(
@@ -461,7 +475,7 @@ describe("scoring and copies", () => {
     for (const line of run.lines.slice(0, 4)) {
       expect(line).toStartWith("CRASHED ");
     }
-  }, 30000);
+  });
 
   test("a caught line names three failed tests and counts the rest", () => {
     const names = ["a", "b", "c", "d", "e"];
@@ -637,35 +651,31 @@ describe("the folder and variables a test gets", () => {
     }
   });
 
-  unix(
-    "a stopped run ends its test and leaves no copies behind",
-    async () => {
-      const tmp = path.join(base, "tmp");
-      const started = path.join(base, "started");
-      fs.mkdirSync(tmp);
-      fs.writeFileSync(path.join(root, "code/value.test.ts"), hanging(started));
-      for (const [signal, status] of [
-        ["SIGINT", 130],
-        ["SIGHUP", 129],
-        ["SIGTERM", 143],
-      ] as const) {
-        const tool = Bun.spawn(toolOn([TRIPLED]), {
-          env: { ...process.env, TMPDIR: tmp },
-          stdout: "ignore",
-          stderr: "ignore",
-        });
-        const pids = await startedPids(started);
-        expect(fs.readdirSync(tmp).length).toBeGreaterThan(0);
-        tool.kill(signal);
-        expect(await tool.exited).toBe(status);
-        expect(fs.readdirSync(tmp)).toEqual([]);
-        for (const pid of pids) {
-          expect(await ended(pid)).toBe(true);
-        }
+  unix("a stopped run ends its test and leaves no copies behind", async () => {
+    const tmp = path.join(base, "tmp");
+    const started = path.join(base, "started");
+    fs.mkdirSync(tmp);
+    fs.writeFileSync(path.join(root, "code/value.test.ts"), hanging(started));
+    for (const [signal, status] of [
+      ["SIGINT", 130],
+      ["SIGHUP", 129],
+      ["SIGTERM", 143],
+    ] as const) {
+      const tool = Bun.spawn(toolOn([TRIPLED]), {
+        env: { ...process.env, TMPDIR: tmp },
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      const pids = await startedPids(started);
+      expect(fs.readdirSync(tmp).length).toBeGreaterThan(0);
+      tool.kill(signal);
+      expect(await tool.exited).toBe(status);
+      expect(fs.readdirSync(tmp)).toEqual([]);
+      for (const pid of pids) {
+        expect(await ended(pid)).toBe(true);
       }
-    },
-    30000,
-  );
+    }
+  });
 
   unix(
     "two quick presses of Ctrl-C in a terminal delete the copies and print no result",
@@ -696,7 +706,6 @@ describe("the folder and variables a test gets", () => {
       expect(fs.readdirSync(tmp)).toEqual([]);
       expect(shown).not.toMatch(/CRASHED|the unchanged copy fails/);
     },
-    30000,
   );
 
   unix("a read-only folder that a test leaves behind is deleted", () => {
@@ -783,7 +792,6 @@ describe("what a failed test leaves behind", () => {
         expect(await ended(Number(pid))).toBe(true);
       }
     },
-    30000,
   );
 
   test("no score is given when the unchanged copy fails after the last plant", () => {
@@ -805,6 +813,32 @@ describe("what a failed test leaves behind", () => {
       /^the unchanged copy passed before the first plant and fails after the last, .*\. The last run exited 1 and ended with:$/m,
     );
   });
+
+  for (const [label, end, status] of [
+    ["fails", 'throw new Error("the fourth run")', 1],
+    ["exits before its tests have run", "process.exit(0)", 0],
+  ] as const) {
+    test(`one caught plant among others gets no score when the last run ${label}`, () => {
+      const runs = path.join(base, "runs");
+      fs.writeFileSync(
+        path.join(root, "code/value.test.ts"),
+        TEST.replace(
+          "  expect(double(3)).toBe(6);",
+          `  const fs = require("node:fs");\n  const runs = ${JSON.stringify(runs)};\n` +
+            `  fs.appendFileSync(runs, "x");\n  if (fs.readFileSync(runs, "utf8") === "xxxx") ${end};\n` +
+            "  expect(double(3)).toBe(6);",
+        ),
+      );
+      const run = plant([TRIPLED, RELABELS]);
+      expect([run.status, run.lines], run.error).toEqual([
+        2,
+        ["CAUGHT triples: doubles failed", "MISSED relabels"],
+      ]);
+      expect(run.error).toContain(
+        `The last run exited ${String(status)} and ended with:`,
+      );
+    });
+  }
 });
 
 describe("plant with scripts and Effect code", () => {
@@ -842,7 +876,7 @@ describe("plant with scripts and Effect code", () => {
         "2 of 3 plants caught",
       ],
     ]);
-  }, 60000);
+  }, 180_000);
 
   test("a script run without its arguments fails before any plant, and a root may be called fresh", () => {
     fs.writeFileSync(path.join(root, "code/checks.ts"), CHECKS);
@@ -1032,7 +1066,7 @@ describe("plant with scripts and Effect code", () => {
         "1 of 2 plants caught",
       ],
     ]);
-  }, 30000);
+  });
 
   test("before the first plant the unchanged run's wall and CPU time are scaled to every plant", async () => {
     const slow = TEST.replace(
@@ -1058,7 +1092,7 @@ describe("plant with scripts and Effect code", () => {
       ],
     ]);
     const match =
-      /^The unchanged copy took (\d+\.\d) s, so (\d+) plants should take about (\d+\.\d) s \(1 more will not apply\)\. It used (\d+\.\d) CPU seconds, so they should use about (\d+\.\d)\.$/.exec(
+      /^The unchanged copy took (\d+\.\d) s, so (\d+) plants, and a last run if one is caught, should take about (\d+\.\d) s \(1 more will not apply\)\. It used (\d+\.\d) CPU seconds, so they should use about (\d+\.\d)\.$/.exec(
         run.lines[0] ?? "",
       );
     expect(match).not.toBeNull();
@@ -1069,8 +1103,8 @@ describe("plant with scripts and Effect code", () => {
     expect(wall).toBeGreaterThanOrEqual(0.7);
     expect(cpu).toBeGreaterThanOrEqual(0.2);
     expect(cpu).toBeLessThan(wall ?? 0);
-    expect(Math.abs((allWall ?? 0) - 2 * (wall ?? 0))).toBeLessThan(0.05);
-    expect(Math.abs((allCpu ?? 0) - 2 * (cpu ?? 0))).toBeLessThan(0.05);
+    expect(Math.abs((allWall ?? 0) - 3 * (wall ?? 0))).toBeLessThan(0.05);
+    expect(Math.abs((allCpu ?? 0) - 3 * (cpu ?? 0))).toBeLessThan(0.05);
   });
 });
 

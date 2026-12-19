@@ -40,8 +40,8 @@ with forward slashes. The control is checked before scoring and excluded from th
 Lint runs put ROOT under a visible name in each isolated copy, preserving relative paths.
 
 TEST runs at low priority where the system allows it. On stderr, the script warns at start when the machine's
-1-minute load is above its number of CPUs, and once the unchanged copy has passed it gives that run's wall and CPU
-time multiplied by the number of plants, an estimate of the whole run. The run goes on either way.
+1-minute load is above its number of CPUs, and once the unchanged copy has passed it gives an estimate of the whole run:
+that run's wall and CPU time, multiplied by the number of plants that apply and one last run. The run goes on either way.
 
 Prints CAUGHT, CRASHED, MISSED, TIMED OUT or NOT APPLIED for each plant, after the unchanged copy has passed. A
 CAUGHT line names the tests that failed. For \`bun test\`, those are its \`(fail) name\` lines, without the one it prints
@@ -50,9 +50,10 @@ check's name, which ends at the next two spaces. A name that the unchanged copy 
 those are the tests of the planted behaviour. A run that fails but names no failed test, as a plant that breaks the
 import does, or a \`bun test\` run that ends before its summary, is CRASHED. That line gives the run's last line, and the
 plant counts as not caught.
-When a run ends, the tool ends the processes that it left. Once a plant was caught, the unchanged copy runs again after
-the last plant. If it fails then, a failed test left something outside its copy or a test does not always pass, so a
-CAUGHT line can be wrong and the tool prints no score.
+When a run ends, the tool ends the processes that the run left, except one in a process group of its own, such as one
+started with \`detached: true\`. Once a plant was caught, the unchanged copy runs again after the last plant. If it fails
+then, a failed test left something outside its copy or a test does not always pass, so a CAUGHT line can be wrong and
+the tool prints no score.
 Exits 0 when every plant was caught, 1 when one was not, and 2, with the reason on stderr, when the unchanged
 copy fails or the arguments are wrong.
 `;
@@ -137,7 +138,7 @@ export const fixed1 = (x: number) => {
 const round1 = (x: number) => Number(fixed1(x));
 
 // The unchanged run's wall and CPU seconds, none where unknown, scaled to the count of plants that apply out of
-// the listed ones. Each figure is rounded before it is multiplied, so the printed sums add up.
+// the listed ones and the last run. Each figure is rounded before it is multiplied, so the printed sums add up.
 export const estimate = (
   wallSeconds: number,
   cpuSeconds: Option.Option<number>,
@@ -146,13 +147,15 @@ export const estimate = (
 ) => {
   const wall = round1(wallSeconds);
   const cpu = Option.map(cpuSeconds, round1);
+  const [runs, last] =
+    count === 0 ? [0, ""] : [count + 1, ", and a last run if one is caught,"];
   return (
-    `The unchanged copy took ${fixed1(wall)} s, so ${String(count)} plants should take about ${fixed1(wall * count)} s` +
+    `The unchanged copy took ${fixed1(wall)} s, so ${String(count)} plants${last} should take about ${fixed1(wall * runs)} s` +
     (listed > count ? ` (${String(listed - count)} more will not apply)` : "") +
     Option.match(cpu, {
       onNone: () => ". This system counts no CPU time of child processes.",
       onSome: (seconds) =>
-        `. It used ${fixed1(seconds)} CPU seconds, so they should use about ${fixed1(seconds * count)}.`,
+        `. It used ${fixed1(seconds)} CPU seconds, so they should use about ${fixed1(seconds * runs)}.`,
     })
   );
 };
@@ -872,7 +875,7 @@ export const main = (argv: ReadonlyArray<string>) =>
         if (baselineOutcome(again, isBunTest) !== "ready") {
           yield* stdio.err(
             "the unchanged copy passed before the first plant and fails after the last, so a CAUGHT line can be wrong. " +
-              "A failed test left something outside its copy, such as a row in a database, or a test doesn't always pass. " +
+              "A failed test left something outside its copy, such as a row in a database or a running server, or a test doesn't always pass. " +
               `The last run ${ending(again)}\n`,
           );
           return 2;
