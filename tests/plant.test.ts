@@ -126,7 +126,11 @@ const plant = (
 const plantWith = async (
   plants: unknown,
   machine: Partial<Machine["Service"]>,
-  options: { test?: string; source?: string } = {},
+  options: {
+    test?: string;
+    source?: string;
+    flags?: ReadonlyArray<string>;
+  } = {},
 ) => {
   const file = writePlants(plants);
   const stdio = recordingStdio();
@@ -145,6 +149,7 @@ const plantWith = async (
   );
   const status = await Effect.runPromise(
     main([
+      ...(options.flags ?? []),
       path.join(root, "code", options.source ?? "value.ts"),
       path.join(root, "code", options.test ?? "value.test.ts"),
       file,
@@ -319,6 +324,32 @@ describe("baseline coverage", () => {
         caught ? "1 of 1 plants caught" : "0 of 1 plants caught",
       );
     }
+  });
+
+  test("a checker that has to be stopped earns no credit, whatever it printed", async () => {
+    const hangsOn = (text: string) =>
+      setup(`const source = await Bun.file("value.ts").text();
+        if (source.includes("debugger")) console.log("FAIL  no-debugger  value.ts");
+        if (source.includes("n * 3")) console.log("FAIL  no-triples  value.ts");
+        if (source.includes("${text}")) await Bun.sleep(60_000);
+        process.exit(source.includes("debugger") ? 1 : 0);`);
+    hangsOn("n * 3");
+    const machine = { limitSeconds: 3 };
+    const options = { ...lint, flags: flag };
+    const plants = await plantWith(cases, machine, options);
+    expect([plants.status, plants.lines.slice(-2)]).toEqual([
+      1,
+      [
+        "TIMED OUT triples: the run took more than 3 s, so it doesn't count as caught",
+        "0 of 1 plants caught",
+      ],
+    ]);
+    hangsOn("debugger");
+    const probe = await plantWith(cases, machine, options);
+    expect([probe.status, probe.lines.at(-1)]).toEqual([
+      2,
+      "The checker took more than 3 s.",
+    ]);
   });
 
   test("a silent, misdirected or broken checker cannot earn a score", () => {
@@ -1111,6 +1142,39 @@ test("answers", () => new Promise<void>((done) => { if (double(3) === 6) done();
         "CAUGHT triples: doubles failed, and the run was stopped because it took more than 3 s",
         "1 of 1 plants caught",
       ],
+    ]);
+  });
+
+  test("a stopped run isn't caught by a name that the unchanged copy printed too", async () => {
+    fs.writeFileSync(
+      path.join(root, "code/value.test.ts"),
+      WAITS.replace(
+        "{ expect(double(3)).toBe(6); }",
+        '{ console.log("(fail) retry 1 of 3"); }',
+      ),
+    );
+    const run = await plantWith([TRIPLED], { limitSeconds: 3 });
+    expect([run.status, run.lines.slice(1)]).toEqual([
+      1,
+      [
+        "TIMED OUT triples: the run took more than 3 s and no test had failed, so it doesn't count as caught",
+        "0 of 1 plants caught",
+      ],
+    ]);
+  });
+
+  test("an unchanged copy that hangs gives no score and says why", async () => {
+    fs.writeFileSync(
+      path.join(root, "code/value.test.ts"),
+      TEST.replace(
+        'test("doubles", () =>',
+        'test("doubles", async () =>',
+      ).replace("  expect(", "  await Bun.sleep(60_000);\n  expect("),
+    );
+    const run = await plantWith([TRIPLED], { limitSeconds: 2 });
+    expect([run.status, run.lines]).toEqual([
+      2,
+      [expect.stringMatching(/Its run took more than 2 s$/)],
     ]);
   });
 
