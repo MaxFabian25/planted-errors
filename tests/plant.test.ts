@@ -10,6 +10,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Effect, Layer, Option } from "effect";
+import { groupMemory } from "../src/memory.ts";
 import { recordingStdio, splitLines } from "../src/stdio.ts";
 import {
   cloneSnapshot,
@@ -17,12 +18,17 @@ import {
   fixed1,
   Machine,
   main,
+  plantLimits,
 } from "../src/plant.ts";
 
 const REPO = path.resolve(import.meta.dir, "..");
 const SCRIPT = path.join(REPO, "src/plant.ts");
 const BUNDLE = path.join(REPO, "dist/planted-errors.js");
 const unix = process.platform === "win32" ? test.skip : test;
+// For the systems on which the tool reads a test's memory.
+const counted = ["linux", "darwin"].includes(process.platform)
+  ? test
+  : test.skip;
 
 // Most tests start several runs of Bun, which can take longer than its default of 5 seconds on a busy machine.
 setDefaultTimeout(60_000);
@@ -134,7 +140,10 @@ const plantWith = async (
     Machine.of({
       loadAverage: () => Option.some(0.5),
       cpuCount: () => Option.some(4),
+      groupMemory: groupMemory(),
       limitSeconds: 1800,
+      leastLimitSeconds: 30,
+      leastLimitBytes: 2e9,
       environment: { ...process.env },
       ...machine,
     }),
@@ -1054,7 +1063,9 @@ describe("plant with scripts and Effect code", () => {
   test("a plant whose test runs past the limit is not caught and the next plant still runs", async () => {
     const started = path.join(base, "started");
     const hangs = ["hangs", "n * 2;\n", `n * 2;\n${hang(started)}`];
+    const began = performance.now();
     const run = await plantWith([hangs, TRIPLED], { limitSeconds: 3 });
+    expect(performance.now() - began).toBeLessThan(20_000);
     for (const pid of await startedPids(started)) {
       expect(await ended(pid)).toBe(true);
     }
@@ -1067,6 +1078,128 @@ describe("plant with scripts and Effect code", () => {
       ],
     ]);
   });
+
+  test("a plant's limits grow with the unchanged run's time, tests and memory", () => {
+    const machine = {
+      limitSeconds: 1800,
+      leastLimitSeconds: 30,
+      leastLimitBytes: 2e9,
+    };
+    for (const [seconds, tests, bytes, limitSeconds, limitBytes] of [
+      [0.2, 1, 1e8, 30, 2e9],
+      [2.42, 1, 1e8, 49, 2e9],
+      [0.2, 50, 1e8, 500, 2e9],
+      [0.2, 1, 3e9, 30, 6e9],
+      [600, 900, 1e8, 1800, 2e9],
+    ] as const) {
+      expect(plantLimits({ seconds, tests, bytes }, machine)).toEqual({
+        seconds: limitSeconds,
+        bytes: limitBytes,
+      });
+    }
+  });
+
+  test("a plant that loops without end is stopped long before the longest time", async () => {
+    // A script, because each passed test of `bun test` would raise the limit by 10 seconds.
+    fs.writeFileSync(
+      path.join(root, "code/check.ts"),
+      'import { double } from "./value.ts";\nif (double(3) !== 6) {\n  console.log("FAIL  doubles");\n  process.exit(1);\n}\n',
+    );
+    const run = await plantWith(
+      [["spins", "n * 2;\n", "n * 2;\nwhile (true) {}\n"], TRIPLED],
+      { leastLimitSeconds: 2 },
+      { test: "check.ts" },
+    );
+    expect(run.lines[1]).toMatch(
+      /^TIMED OUT spins: the test ran past \d\d? s, so it doesn't count as caught$/,
+    );
+    expect([run.status, run.lines.slice(2)]).toEqual([
+      1,
+      ["CAUGHT triples: doubles failed", "1 of 2 plants caught"],
+    ]);
+  });
+
+  counted(
+    "a plant that fills the memory is stopped, also when it loops without a pause",
+    async () => {
+      const started = path.join(base, "started");
+      // It stops at 700 MB by itself, so that a broken limit can't fill the machine that runs this test.
+      const hoards = [
+        "hoards",
+        "n * 2;\n",
+        `n * 2;\nawait Bun.write(${JSON.stringify(started)}, \`\${process.pid}.\`);\nconst held = [];\n` +
+          "while (true) if (held.length < 70) held.push(Buffer.alloc(1e7, 1));\n",
+      ];
+      const run = await plantWith([hoards, TRIPLED], {
+        leastLimitBytes: 4e8,
+        limitSeconds: 20,
+      });
+      expect([run.status, run.lines.slice(1)]).toEqual([
+        1,
+        [
+          "OUT OF MEMORY hoards: the test used more than 0.4 GB of memory, so it doesn't count as caught",
+          "CAUGHT triples: doubles failed",
+          "1 of 2 plants caught",
+        ],
+      ]);
+      for (const pid of await startedPids(started)) {
+        expect(await ended(pid)).toBe(true);
+      }
+    },
+  );
+
+  counted(
+    "a plant may use as much memory as the unchanged copy did",
+    async () => {
+      fs.writeFileSync(
+        path.join(root, "code/value.test.ts"),
+        TEST.replace(
+          'test("doubles", () =>',
+          'test("doubles", async () =>',
+        ).replace(
+          "  expect(",
+          "  const held = Buffer.alloc(2e8, 1);\n  await Bun.sleep(500);\n  expect(held.length).toBe(2e8);\n  expect(",
+        ),
+      );
+      const run = await plantWith([TRIPLED], { leastLimitBytes: 1 });
+      expect([run.status, run.lines.slice(1)]).toEqual([
+        0,
+        ["CAUGHT triples: doubles failed", "1 of 1 plants caught"],
+      ]);
+    },
+  );
+
+  counted(
+    "a group's memory includes that of the processes its first one started",
+    async () => {
+      const ready = path.join(base, "started");
+      const holds = (then: string) =>
+        `const held = Buffer.alloc(1e8, 1);\n${then}\nawait Bun.sleep(60_000);\nconsole.log(held.length);\n`;
+      const child = path.join(base, "child.ts");
+      const parent = path.join(base, "parent.ts");
+      fs.writeFileSync(
+        child,
+        holds(
+          `await Bun.write(${JSON.stringify(ready)}, \`\${process.ppid} \${process.pid}.\`);`,
+        ),
+      );
+      fs.writeFileSync(
+        parent,
+        holds(`Bun.spawn([process.execPath, ${JSON.stringify(child)}]);`),
+      );
+      const first = Bun.spawn([process.execPath, parent], { detached: true });
+      const bytes = () => Option.getOrThrow(groupMemory()(first.pid));
+      await startedPids(ready);
+      const held = bytes();
+      process.kill(-first.pid, "SIGKILL");
+      await first.exited;
+      expect(held).toBeGreaterThan(2e8);
+      expect(held).toBeLessThan(1e9);
+      while (bytes() > 0) {
+        await Bun.sleep(20);
+      }
+    },
+  );
 
   test("before the first plant the unchanged run's wall and CPU time are scaled to every plant", async () => {
     const slow = TEST.replace(
