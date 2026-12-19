@@ -87,13 +87,14 @@ Run `planted-errors` without arguments to print the full reference.
 
 ### Results
 
-| Result        | Meaning                                                                                               | Counts as caught |
-| ------------- | ----------------------------------------------------------------------------------------------------- | ---------------- |
-| `CAUGHT`      | A test failed. The line names up to three of the tests that failed.                                   | yes              |
-| `MISSED`      | The run passed, so no test noticed the mistake.                                                       | no               |
-| `CRASHED`     | The run broke or ended early, for example because of an import, a `beforeAll` hook or `process.exit`. | no               |
-| `TIMED OUT`   | The run took longer than 30 minutes.                                                                  | no               |
-| `NOT APPLIED` | `old` doesn't occur exactly once, or `new` is the same text.                                          | no               |
+| Result          | Meaning                                                                                                       | Counts as caught |
+| --------------- | ------------------------------------------------------------------------------------------------------------- | ---------------- |
+| `CAUGHT`        | A test failed. The line names up to three of the tests that failed.                                           | yes              |
+| `MISSED`        | The run passed, so no test noticed the mistake.                                                               | no               |
+| `CRASHED`       | The run broke or ended early, for example because of an import, a `beforeAll` hook or `process.exit`.         | no               |
+| `TIMED OUT`     | The run took 20 times as long as the unchanged copy. The limit is at least 30 seconds and at most 30 minutes. | no               |
+| `OUT OF MEMORY` | The run held four times as much memory as the unchanged copy. The limit is at least 2 GB.                     | no               |
+| `NOT APPLIED`   | `old` doesn't occur exactly once, or `new` is the same text.                                                  | no               |
 
 Check that the tests named after `CAUGHT` are the ones that cover the planted mistake.
 
@@ -110,7 +111,8 @@ The exit code is 0 when every mistake was caught and 1 when one wasn't. It is 2 
 - A test changes only its copy when it writes inside `ROOT` through a relative path or a variable such as `PWD`. A test that writes to an absolute path from your code, your tests or `.env` changes the original file, and so does one that uses a URL such as `file:/...`.
 - Every run shares what is outside `ROOT`, such as a database. If a test fails before it cleans up there, what it leaves can make the next result wrong. The last run of the unchanged copy notices this only when the leftovers make a test fail.
 - An absolute symlink, or one that leads out of `ROOT`, stops the run. In a workspace, use the workspace's folder as `ROOT`.
-- The tool hasn't been tested on Windows.
+- A planted mistake can make a test loop and allocate for ever. The tool checks the memory of each run five times a second, so a run can pass the limit for a moment. It doesn't count a process in a process group of its own, such as one started with `detached: true`.
+- The tool hasn't been tested on Windows, and it doesn't limit memory there.
 
 ## Licence
 

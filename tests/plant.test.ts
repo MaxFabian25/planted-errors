@@ -10,6 +10,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Effect, Layer, Option } from "effect";
+import { groupMemory } from "../src/memory.ts";
 import { recordingStdio, splitLines } from "../src/stdio.ts";
 import {
   cloneSnapshot,
@@ -134,7 +135,10 @@ const plantWith = async (
     Machine.of({
       loadAverage: () => Option.some(0.5),
       cpuCount: () => Option.some(4),
+      groupMemory: groupMemory(),
       limitSeconds: 1800,
+      floorSeconds: 30,
+      floorBytes: 2e9,
       environment: { ...process.env },
       ...machine,
     }),
@@ -1054,7 +1058,9 @@ describe("plant with scripts and Effect code", () => {
   test("a plant whose test runs past the limit is not caught and the next plant still runs", async () => {
     const started = path.join(base, "started");
     const hangs = ["hangs", "n * 2;\n", `n * 2;\n${hang(started)}`];
+    const began = performance.now();
     const run = await plantWith([hangs, TRIPLED], { limitSeconds: 3 });
+    expect(performance.now() - began).toBeLessThan(20_000);
     for (const pid of await startedPids(started)) {
       expect(await ended(pid)).toBe(true);
     }
@@ -1064,6 +1070,83 @@ describe("plant with scripts and Effect code", () => {
         "TIMED OUT hangs: the test ran past 3 s, so it doesn't count as caught",
         "CAUGHT triples: doubles failed",
         "1 of 2 plants caught",
+      ],
+    ]);
+  });
+
+  test("an endless loop is stopped after a limit taken from the unchanged copy, long before 30 minutes", async () => {
+    const run = await plantWith(
+      [["loops", "n * 2;\n", "n * 2;\nfor (;;) {}\n"]],
+      {
+        floorSeconds: 2,
+      },
+    );
+    const [, loops = "", score] = run.lines;
+    const seconds = /^TIMED OUT loops: the test ran past (\d+) s, /.exec(loops);
+    const unchanged = /^The unchanged copy took (\d+\.\d) s/.exec(
+      run.lines[0] ?? "",
+    );
+    expect([run.status, score]).toEqual([1, "0 of 1 plants caught"]);
+    expect(Number(seconds?.[1])).toBeGreaterThanOrEqual(2);
+    // The estimate rounds the time to a tenth of a second, which the limit multiplies by 20.
+    expect(Number(seconds?.[1])).toBeLessThanOrEqual(
+      Math.max(2, Number(unchanged?.[1]) * 20 + 2),
+    );
+  });
+
+  const ALLOCATES =
+    "const held: Array<Uint8Array> = [];\n" +
+    "while (held.length < 30) held.push(new Uint8Array(50_000_000).fill(1));\n" +
+    "Bun.sleepSync(40_000);\n";
+  for (const [where, code] of [
+    ["the test", ALLOCATES],
+    [
+      "a program that the test starts",
+      `Bun.spawnSync([process.execPath, "-e", ${JSON.stringify(ALLOCATES)}]);\n`,
+    ],
+  ] as const) {
+    unix(
+      `a plant that fills the memory through ${where} is stopped and the next plant still runs`,
+      async () => {
+        const began = performance.now();
+        const run = await plantWith(
+          [["fills", "n * 2;\n", `n * 2;\n${code}`], TRIPLED],
+          { floorBytes: 1e9 },
+        );
+        expect(performance.now() - began).toBeLessThan(10_000);
+        expect([run.status, run.lines.slice(1)]).toEqual([
+          1,
+          [
+            "OUT OF MEMORY fills: the test held more than 1.0 GB of memory, so it doesn't count as caught",
+            "CAUGHT triples: doubles failed",
+            "1 of 2 plants caught",
+          ],
+        ]);
+      },
+    );
+  }
+
+  test("a plant may hold four times the memory of the unchanged copy", async () => {
+    const readings = [3e9, 11e9, 11e9];
+    const run = await plantWith([TRIPLED], {
+      groupMemory: Option.some(() => readings.shift() ?? 0),
+    });
+    expect(run.lines.slice(1)).toEqual([
+      "CAUGHT triples: doubles failed",
+      "1 of 1 plants caught",
+    ]);
+  });
+
+  test("a system whose memory can't be read keeps the time limit and says so", async () => {
+    const run = await plantWith([TRIPLED], { groupMemory: Option.none() });
+    expect([run.status, run.lines.slice(1)]).toEqual([
+      0,
+      [
+        expect.stringMatching(
+          /^The tool can't read a run's memory on this system, so only the limit of \d+ s stops a planted endless loop\.$/,
+        ),
+        "CAUGHT triples: doubles failed",
+        "1 of 1 plants caught",
       ],
     ]);
   });
