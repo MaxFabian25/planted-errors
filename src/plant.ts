@@ -9,8 +9,11 @@ import {
   Layer,
   Option,
   Result,
+  Schedule,
   Schema,
 } from "effect";
+import type { GroupMemory } from "./memory.ts";
+import { groupMemory } from "./memory.ts";
 import { runScript, splitLines, Stdio } from "./stdio.ts";
 
 export const USAGE = `Plant one defect at a time in a copy of a source file and run its test file on each copy.
@@ -41,10 +44,16 @@ Lint runs put ROOT under a visible name in each isolated copy, preserving relati
 
 TEST runs at low priority where the system allows it. On stderr, the script warns at start when the machine's
 1-minute load is above its number of CPUs, and once the unchanged copy has passed it gives an estimate of the whole run:
-that run's wall and CPU time, multiplied by the number of plants that apply and one last run. The run goes on either way.
+that run's wall and CPU time, multiplied by the number of plants that apply plus one last run, or 0 when none applies.
+The run goes on either way.
 
-Prints CAUGHT, CRASHED, MISSED, TIMED OUT or NOT APPLIED for each plant, after the unchanged copy has passed. A
-CAUGHT line names the tests that failed. For \`bun test\`, those are its \`(fail) name\` lines, without the one it prints
+A planted mistake can make a test loop for ever. The tool stops a plant's run when it takes 20 times as long as the
+unchanged copy, though never before 2 minutes and always after 30 minutes, or when it holds 4 times as much memory,
+though never below 2 GB. It reads the memory five times a second, on macOS and Linux only. A process in a process group
+of its own isn't counted. The plant is TIMED OUT or OUT OF MEMORY, or CAUGHT when a test had already failed.
+
+Prints CAUGHT, CRASHED, MISSED, TIMED OUT, OUT OF MEMORY or NOT APPLIED for each plant, after the unchanged copy has
+passed. A CAUGHT line names the tests that failed. For \`bun test\`, those are its \`(fail) name\` lines, without the one it prints
 for a beforeAll or afterAll hook. For any other file, they are the lines that it prints as \`FAIL\`, two spaces and the
 check's name, which ends at the next two spaces. A name that the unchanged copy also printed does not count. Check that
 those are the tests of the planted behaviour. A run that fails but names no failed test, as a plant that breaks the
@@ -81,9 +90,10 @@ const baselineOutcome = ({ output, status }: RunResult, isBunTest: boolean) => {
 };
 
 // How a run of the unchanged copy that failed ended.
-const ending = ({ output, status }: RunResult) =>
+const ending = ({ output, status, stopped }: RunResult) =>
   Option.match(status, {
-    onNone: () => output,
+    onNone: () =>
+      Option.match(stopped, { onNone: () => output, onSome: (s) => s.reason }),
     onSome: (code) =>
       `exited ${String(code)} and ended with:\n${splitLines(output).slice(-TAIL).join("\n")}`,
   });
@@ -98,13 +108,22 @@ export class PlantError extends Schema.TaggedError<
   { readonly brand: unique symbol }
 >()("PlantError", { message: Schema.String }) {}
 
+// How much more than the unchanged copy a plant's run may use before the tool stops it.
+const TIMES_LONGER = 20;
+const TIMES_MORE_MEMORY = 4;
+const BETWEEN_READINGS = Duration.millis(200);
+
 // What the script reads from the machine, so a test can stand in for a busy machine or a short limit.
 export class Machine extends Context.Service<
   Machine,
   {
     readonly loadAverage: () => Option.Option<number>;
     readonly cpuCount: () => Option.Option<number>;
+    readonly groupMemory: Option.Option<GroupMemory>;
+    // The most any run may take, and the least that a plant's run is allowed.
     readonly limitSeconds: number;
+    readonly floorSeconds: number;
+    readonly floorBytes: number;
     readonly environment: Readonly<Record<string, string | undefined>>;
   }
 >()("planted-errors/plant/Machine") {
@@ -119,7 +138,10 @@ export class Machine extends Context.Service<
         const count = os.availableParallelism();
         return count > 0 ? Option.some(count) : Option.none();
       },
+      groupMemory: groupMemory(),
       limitSeconds: 1800,
+      floorSeconds: 120,
+      floorBytes: 2e9,
       environment: { ...process.env },
     }),
   );
@@ -136,6 +158,8 @@ export const fixed1 = (x: number) => {
 };
 
 const round1 = (x: number) => Number(fixed1(x));
+
+const gigabytes = (bytes: number) => `${fixed1(bytes / 1e9)} GB`;
 
 // The unchanged run's wall and CPU seconds, none where unknown, scaled to the count of plants that apply out of
 // the listed ones and the last run. Each figure is rounded before it is multiplied, so the printed sums add up.
@@ -190,6 +214,13 @@ const failedTests = (output: string, isBunTest: boolean) =>
     ),
   ).filter((name) => !isBunTest || !BUN_HOOK.test(name));
 
+// The line for a run with failed tests.
+const caughtLine = (label: string, names: ReadonlyArray<string>) => {
+  const more =
+    names.length > NAMED ? ` and ${String(names.length - NAMED)} more` : "";
+  return `CAUGHT ${label}: ${names.slice(0, NAMED).join(", ")}${more} failed`;
+};
+
 // The line for a failed run: CAUGHT with the tests it names, or CRASHED with its last line when it names none or ended
 // early.
 const outcome = (
@@ -203,9 +234,7 @@ const outcome = (
     const reason = finished ? "no test failed" : "bun test ended early";
     return `CRASHED ${label}: ${reason}, the run ended with: ${last.trim()}`;
   }
-  const more =
-    names.length > NAMED ? ` and ${String(names.length - NAMED)} more` : "";
-  return `CAUGHT ${label}: ${names.slice(0, NAMED).join(", ")}${more} failed`;
+  return caughtLine(label, names);
 };
 
 const message = (error: unknown) =>
@@ -418,11 +447,25 @@ const testEnvironment = (
   return result;
 };
 
+// The limits on one run, and the verdict on a run that the tool stopped because it passed one.
+interface Limits {
+  readonly seconds: number;
+  readonly bytes: number;
+}
+type Verdict = "TIMED OUT" | "OUT OF MEMORY";
+interface Stopped {
+  readonly verdict: Verdict;
+  readonly reason: string;
+}
+
 interface RunResult {
-  // The exit status, negative for a signal, or none when the run passed the limit.
+  // The exit status, negative for a signal, or none when the run passed a limit.
   readonly status: Option.Option<number>;
+  readonly stopped: Option.Option<Stopped>;
   readonly output: string;
   readonly cpuSeconds: Option.Option<number>;
+  // The most memory that a reading found.
+  readonly peakBytes: number;
 }
 
 interface Mutation {
@@ -442,6 +485,7 @@ const run = (
   mutation: Option.Option<Mutation>,
   testArguments: ReadonlyArray<string>,
   copyName: string,
+  limits: Limits,
 ) =>
   Effect.gen(function* () {
     const machine = yield* Machine;
@@ -492,33 +536,62 @@ const run = (
       }
       return started.exited;
     });
-    const finished = yield* Effect.promise(() => started.exited).pipe(
-      Effect.timeoutOption(Duration.seconds(machine.limitSeconds)),
+    let peakBytes = 0;
+    const tooLong = Effect.sleep(Duration.seconds(limits.seconds)).pipe(
+      Effect.as<Verdict>("TIMED OUT"),
+    );
+    const tooMuchMemory = Option.match(machine.groupMemory, {
+      onNone: () => Effect.never,
+      onSome: (memoryOf) =>
+        Effect.sync(() => {
+          peakBytes = Math.max(peakBytes, memoryOf(started.pid));
+          return peakBytes > limits.bytes;
+        }).pipe(
+          Effect.repeat({
+            schedule: Schedule.spaced(BETWEEN_READINGS),
+            until: (passed) => passed,
+          }),
+          Effect.as<Verdict>("OUT OF MEMORY"),
+        ),
+    });
+    const ended = yield* Effect.promise(() => started.exited).pipe(
+      Effect.raceFirst(tooLong),
+      Effect.raceFirst(tooMuchMemory),
       // Also after a run that ended by itself, because a process it left could answer the next run's test.
       Effect.ensuring(stop),
     );
-    const exitCode = Option.getOrElse(finished, () => 1);
     const usage = started.resourceUsage();
     const cpuSeconds = Option.map(
       Option.fromNullishOr(usage),
       (used) => (Number(used.cpuTime.user) + Number(used.cpuTime.system)) / 1e6,
     );
-    if (Option.isNone(finished)) {
+    const output = new TextDecoder().decode(fs.readFileSync(outputFile));
+    if (typeof ended === "string") {
       return {
         status: Option.none(),
-        output: `ran past ${String(machine.limitSeconds)} s`,
+        stopped: Option.some({
+          verdict: ended,
+          reason:
+            ended === "TIMED OUT"
+              ? `took more than ${String(limits.seconds)} s`
+              : `held more than ${gigabytes(limits.bytes)} of memory`,
+        }),
+        output,
         cpuSeconds,
+        peakBytes,
       } satisfies RunResult;
     }
     const signal = started.signalCode;
     const status =
       signal === null
-        ? exitCode
+        ? ended
         : -(typeof signal === "number" ? signal : os.constants.signals[signal]);
     return {
       status: Option.some(status),
-      output: new TextDecoder().decode(fs.readFileSync(outputFile)),
+      stopped: Option.none(),
+      output,
       cpuSeconds,
+      peakBytes,
     } satisfies RunResult;
   }).pipe(Effect.scoped);
 
@@ -693,7 +766,7 @@ export const main = (argv: ReadonlyArray<string>) =>
         removeFolder,
       );
       const snapshot = path.join(snapshotFolder, "root");
-      const runCopy = (mutation: Option.Option<Mutation>) =>
+      const runCopy = (mutation: Option.Option<Mutation>, limits: Limits) =>
         run(
           snapshot,
           cowState,
@@ -703,7 +776,13 @@ export const main = (argv: ReadonlyArray<string>) =>
           mutation,
           testArguments,
           copyName,
+          limits,
         );
+      // The unchanged copy does what the caller's own test run does, so only a hang stops it.
+      const unchangedLimits = {
+        seconds: machine.limitSeconds,
+        bytes: Number.POSITIVE_INFINITY,
+      };
       const originals = new Map<string, string>();
       const targetFiles = unique([
         source,
@@ -726,7 +805,9 @@ export const main = (argv: ReadonlyArray<string>) =>
         catch: (error) => new PlantError({ message: message(error) }),
       });
       const began = performance.now();
-      const unchanged = yield* Effect.result(runCopy(Option.none()));
+      const unchanged = yield* Effect.result(
+        runCopy(Option.none(), unchangedLimits),
+      );
       const wall = (performance.now() - began) / 1000;
       if (Result.isFailure(unchanged)) {
         yield* stdio.err(
@@ -748,6 +829,16 @@ export const main = (argv: ReadonlyArray<string>) =>
         );
         return 2;
       }
+      const plantLimits = {
+        seconds: Math.min(
+          machine.limitSeconds,
+          Math.ceil(Math.max(machine.floorSeconds, wall * TIMES_LONGER)),
+        ),
+        bytes: Math.max(
+          machine.floorBytes,
+          result.peakBytes * TIMES_MORE_MEMORY,
+        ),
+      };
       // The unchanged copy passed, so a failed test that it names is only text that a passing test printed.
       const printed = new Set(failedTests(result.output, isBunTest));
       const scored = resolvedPlants.filter((plant) => plant.label !== rule);
@@ -780,6 +871,7 @@ export const main = (argv: ReadonlyArray<string>) =>
                 () => control.replacement,
               ),
             }),
+            plantLimits,
           ),
         );
         if (
@@ -790,7 +882,11 @@ export const main = (argv: ReadonlyArray<string>) =>
         ) {
           const detail = Result.isFailure(probe)
             ? probe.failure.message
-            : splitLines(probe.success.output).slice(-TAIL).join("\n");
+            : Option.match(probe.success.stopped, {
+                onNone: () =>
+                  splitLines(probe.success.output).slice(-TAIL).join("\n"),
+                onSome: ({ reason }) => `The checker ${reason}.`,
+              });
           yield* stdio.err(
             `Lint control failed: expected exit 1 and a new "${diagnostic}". Check ignored paths and the checker.\n${detail}\n`,
           );
@@ -810,6 +906,11 @@ export const main = (argv: ReadonlyArray<string>) =>
       yield* stdio.err(
         `${estimate(wall, result.cpuSeconds, applying, scored.length)}\n`,
       );
+      if (Option.isNone(machine.groupMemory)) {
+        yield* stdio.err(
+          `The tool can't read a run's memory on this system, so only the limit of ${String(plantLimits.seconds)} s stops a planted endless loop.\n`,
+        );
+      }
       let caught = 0;
       for (const plant of scored) {
         const { label, old, replacement, targetFile } = plant;
@@ -828,6 +929,7 @@ export const main = (argv: ReadonlyArray<string>) =>
               relPath: path.relative(root, targetFile),
               text: original.replace(old, () => replacement),
             }),
+            plantLimits,
           ),
         );
         if (Result.isFailure(planted)) {
@@ -836,13 +938,24 @@ export const main = (argv: ReadonlyArray<string>) =>
           );
           continue;
         }
-        const { status, output } = planted.success;
+        const { status, stopped, output } = planted.success;
         const finished = !isBunTest || BUN_RAN.test(output);
-        if (Option.isNone(status)) {
+        if (Option.isSome(stopped)) {
+          const { verdict, reason } = stopped.value;
+          // A linter's run has to end by itself, because its exit status says whether it worked.
+          const names =
+            rule === undefined
+              ? failedTests(output, isBunTest).filter(
+                  (name) => !printed.has(name),
+                )
+              : [];
+          caught += names.length > 0 ? 1 : 0;
           yield* stdio.out(
-            `TIMED OUT ${label}: the test ${output}, so it doesn't count as caught\n`,
+            names.length > 0
+              ? `${caughtLine(label, names)}, and the run was stopped because it ${reason}\n`
+              : `${verdict} ${label}: the run ${reason} and no test had failed, so it doesn't count as caught\n`,
           );
-        } else if (status.value === 0 && finished) {
+        } else if (Option.contains(status, 0) && finished) {
           yield* stdio.out(`MISSED ${label}\n`);
         } else {
           let evidence = output;
@@ -852,10 +965,10 @@ export const main = (argv: ReadonlyArray<string>) =>
               const match = /^FAIL  (\S+)  (.+)$/.exec(line);
               return match?.[2] === target;
             });
-            if (status.value !== 1 || !diagnostics.length) {
+            if (!Option.contains(status, 1) || !diagnostics.length) {
               const last = splitLines(output.trim()).at(-1) || "no output";
               yield* stdio.out(
-                `CRASHED ${label}: expected exit 1 and a diagnostic on ${target}, got exit ${String(status.value)}: ${last}\n`,
+                `CRASHED ${label}: expected exit 1 and a diagnostic on ${target}, got exit ${String(Option.getOrElse(status, () => "none"))}: ${last}\n`,
               );
               continue;
             }
@@ -871,7 +984,7 @@ export const main = (argv: ReadonlyArray<string>) =>
       }
       if (caught > 0) {
         // Runs share what is outside their copies, so a failed test can make the next one fail too.
-        const again = yield* runCopy(Option.none());
+        const again = yield* runCopy(Option.none(), unchangedLimits);
         if (baselineOutcome(again, isBunTest) !== "ready") {
           yield* stdio.err(
             "the unchanged copy passed before the first plant and fails after the last, so a CAUGHT line can be wrong. " +
