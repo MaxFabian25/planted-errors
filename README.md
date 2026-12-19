@@ -58,7 +58,7 @@ test("cancels a slow request", async () => {
 
 ## Install
 
-You need [Bun](https://bun.sh) 1.4.5 or later. Test files for Vitest also need Vitest 3 or later in your project, or [Vite+](https://viteplus.dev), which contains it. The tool is tested with Vitest 5.1.2 and Vite+ 1.11.1.
+You need [Bun](https://bun.sh) 1.4.5 or later. Test files for Vitest also need Vitest 4 or later in your project, or [Vite+](https://viteplus.dev), which contains it. The tool is tested with Vitest 5.1.2 and Vite+ 1.11.1.
 
 ```bash
 bun add --dev planted-errors
@@ -96,7 +96,7 @@ A file that imports `bun:test` never runs under Vitest.
 | --------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ---------------- |
 | `CAUGHT`        | A test failed. The line names up to three of the tests that failed.                                                                  | yes              |
 | `MISSED`        | The run passed, so no test noticed the mistake.                                                                                      | no               |
-| `CRASHED`       | The run broke or ended early, for example because of an import, a `beforeAll` hook or `process.exit`.                                | no               |
+| `CRASHED`       | The run broke or ended early, for example because of an import, a `beforeAll` hook or `process.exit` under `bun test`.               | no               |
 | `TIMED OUT`     | The run took 20 times as long as the unchanged copy, and no test had failed. The limit is at least 2 minutes and at most 30 minutes. | no               |
 | `OUT OF MEMORY` | The run held four times as much memory as the unchanged copy, and no test had failed. The limit is at least 2 GB.                    | no               |
 | `NOT APPLIED`   | `old` doesn't occur exactly once, or `new` is the same text.                                                                         | no               |
@@ -111,7 +111,7 @@ The exit code is 0 when every mistake was caught and 1 when one wasn't. It is 2 
 
 - You write each mistake yourself. To generate them across a whole codebase, use a mutation-testing tool such as [StrykerJS](https://stryker-mutator.io).
 - Vitest uses your configuration, except that the tool replaces its reporters. The copies hold your `node_modules` with Vitest's caches, so a run doesn't change the originals.
-- Vitest loads a file whose import names an export that is missing. A mistake that removes an export is then `CAUGHT` by the tests that use it, while `bun test` can't load the file and the mistake is `CRASHED`.
+- Vitest loads a file whose import names an export that is missing. A mistake that removes an export is then `CAUGHT` by the tests that use it, while `bun test` can't load the file and the mistake is `CRASHED`. Vitest also turns `process.exit` inside a test into a failed test, so that mistake is `CAUGHT` too.
 - The copies leave out `.git`. Use `--keep-git` when a test needs the repository's history.
 - The copies hold your other files, `.env` included. They're in your temporary folder, and the tool deletes them when it ends or you press Ctrl-C.
 - A test changes only its copy when it writes inside `ROOT` through a relative path or a variable such as `PWD`. A test that writes to an absolute path from your code, your tests or `.env` changes the original file, and so does one that uses a URL such as `file:/...`.
