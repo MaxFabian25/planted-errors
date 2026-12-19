@@ -45,7 +45,6 @@
     "format:check": "bun fmt --check",
     "check": "bun run typecheck && bun run lint",
     "test": "bun --no-env-file --bun vp test run",
-    "test:affected": "bun --no-env-file --bun vp run --no-bail affected-tests",
     "verify": "bun run build && bun run check && bun run test"
   },
   "devDependencies": {
@@ -53,7 +52,7 @@
     "@oxlint/plugins": "1.97.0",
     "@types/bun": "1.4.5",
     "effect": "4.2.1",
-    "effect-config": "github:MaxFabian25/effect-config#a96498a330a15e1d4c6cc16d76de7f2ad320d153",
+    "effect-config": "github:MaxFabian25/effect-config#caa8c11",
     "oxlint": "1.97.0",
     "oxlint-tsgolint": "7.0.2009",
     "typescript": "7.0.2",
