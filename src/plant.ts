@@ -50,7 +50,8 @@ The run goes on either way.
 A planted mistake can make a test loop for ever. The tool stops a plant's run when it takes 20 times as long as the
 unchanged copy, though never before 2 minutes and always after 30 minutes, or when it holds 4 times as much memory,
 though never below 2 GB. It reads the memory five times a second, on macOS and Linux only. A process in a process group
-of its own isn't counted. The plant is TIMED OUT or OUT OF MEMORY, or CAUGHT when a test had already failed.
+of its own isn't counted. The plant is TIMED OUT or OUT OF MEMORY, or CAUGHT when the output already names a failed
+test. With --lint-control a stopped plant is never CAUGHT, because the checker has to end by itself.
 
 Prints CAUGHT, CRASHED, MISSED, TIMED OUT, OUT OF MEMORY or NOT APPLIED for each plant, after the unchanged copy has
 passed. A CAUGHT line names the tests that failed. For \`bun test\`, those are its \`(fail) name\` lines, without the one it prints
@@ -953,7 +954,7 @@ export const main = (argv: ReadonlyArray<string>) =>
           yield* stdio.out(
             names.length > 0
               ? `${caughtLine(label, names)}, and the run was stopped because it ${reason}\n`
-              : `${verdict} ${label}: the run ${reason} and no test had failed, so it doesn't count as caught\n`,
+              : `${verdict} ${label}: the run ${reason}${rule === undefined ? " and no test had failed" : ""}, so it doesn't count as caught\n`,
           );
         } else if (Option.contains(status, 0) && finished) {
           yield* stdio.out(`MISSED ${label}\n`);

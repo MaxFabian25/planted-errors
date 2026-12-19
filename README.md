@@ -112,6 +112,8 @@ The exit code is 0 when every mistake was caught and 1 when one wasn't. It is 2 
 - Every run shares what is outside `ROOT`, such as a database. If a test fails before it cleans up there, what it leaves can make the next result wrong. The last run of the unchanged copy notices this only when the leftovers make a test fail.
 - An absolute symlink, or one that leads out of `ROOT`, stops the run. In a workspace, use the workspace's folder as `ROOT`.
 - A planted mistake can make a test loop and allocate for ever. The tool checks the memory of each run five times a second, so a run can pass the limit for a moment. It doesn't count a process in a process group of its own, such as one started with `detached: true`.
+- A stopped run has no exit code, so the tool judges it by its printed lines alone. A passing test that prints a line such as `(fail) my text`, which the unchanged copy doesn't print, then looks like a failed test.
+- A loop that JavaScript ends by itself with an error, such as a string that grows too long, can be `CAUGHT` in one run and `OUT OF MEMORY` in the next. It depends on which limit it reaches first.
 - The tool hasn't been tested on Windows, and it doesn't limit memory there.
 
 ## Licence
