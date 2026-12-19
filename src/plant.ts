@@ -28,15 +28,19 @@ the copy are rejected. Each copy leaves out every \`.git\` in ROOT, so a TEST th
 With --keep-git the copies keep \`.git\`; a ROOT whose \`.git\` is a file, as in a linked worktree, then stops the
 run, because its copies would share the original's index and branches.
 TEST runs in the copy of the folder you are in, or of ROOT when you are outside it, so it finds the same bunfig.toml,
-.env and relative paths as your own runs. A \`*.test.*\`, \`*_test.*\`, \`*.spec.*\` or \`*_spec.*\` file runs as
-\`bun test TEST\`, and any other file as \`bun TEST\`. It must import SOURCE by a relative path. NO_COLOR is set and
-FORCE_COLOR removed, so the output stays plain. PWD and every other variable that holds one path under ROOT point into
-the copy. A value that Bun loads from .env stays as it is, so an absolute path there still names the original file.
+.env and relative paths as your own runs. What TEST itself imports decides how it runs. A file that imports \`vitest\`,
+\`vite-plus/test\` or \`@effect/vitest\` runs under Vitest on Bun, as \`vp test run TEST\` when ROOT holds Vite+ and as
+\`vitest run TEST\` otherwise. A file that imports \`bun:test\`, or none of these, runs as \`bun test TEST\` when its name is
+\`*.test.*\`, \`*_test.*\`, \`*.spec.*\` or \`*_spec.*\`, and as \`bun TEST\` otherwise.
+TEST must import SOURCE by a relative path. NO_COLOR is set and FORCE_COLOR removed, so the output stays plain.
+VP_VERSION, which \`vp\` sets, is removed, because Oxlint ignores .oxlintrc.json when it is there. PWD and every other
+variable that holds one path under ROOT point into the copy. A value that Bun loads from .env stays as it is, so an
+absolute path there still names the original file.
 Everything after \`--\` is passed to TEST as its arguments. In each of them, \`{fresh}\` becomes the path of a folder that
 does not exist yet, a new one for each run, for a TEST that writes its results to a folder it must create itself. The
 folder goes when its run ends.
 
-The tool stops when \`bun test\` runs no test on the unchanged copy. For a linter, use --lint-control=RULE.
+The tool stops when \`bun test\` or Vitest runs no test on the unchanged copy. For a linter, use --lint-control=RULE.
 Include one extra plant labelled RULE. It must cause TEST to exit 1 and print exactly
 "FAIL  RULE  PATH" for that violation, where PATH is SOURCE relative to the folder TEST runs in,
 with forward slashes. The control is checked before scoring and excluded from the score.
@@ -50,16 +54,18 @@ The run goes on either way.
 A planted mistake can make a test loop for ever. The tool stops a plant's run when it takes 20 times as long as the
 unchanged copy, though never before 2 minutes and always after 30 minutes, or when it holds 4 times as much memory,
 though never below 2 GB. It reads the memory five times a second, on macOS and Linux only. A process in a process group
-of its own isn't counted. The plant is TIMED OUT or OUT OF MEMORY, or CAUGHT when the output already names a failed
+of its own isn't counted. The plant is TIMED OUT or OUT OF MEMORY, or CAUGHT when the run already named a failed
 test. With --lint-control a stopped plant is never CAUGHT, because the checker has to end by itself.
 
 Prints CAUGHT, CRASHED, MISSED, TIMED OUT, OUT OF MEMORY or NOT APPLIED for each plant, after the unchanged copy has
 passed. A CAUGHT line names the tests that failed. For \`bun test\`, those are its \`(fail) name\` lines, without the one it prints
-for a beforeAll or afterAll hook. For any other file, they are the lines that it prints as \`FAIL\`, two spaces and the
-check's name, which ends at the next two spaces. A name that the unchanged copy also printed does not count. Check that
-those are the tests of the planted behaviour. A run that fails but names no failed test, as a plant that breaks the
-import does, or a \`bun test\` run that ends before its summary, is CRASHED. That line gives the run's last line, and the
-plant counts as not caught.
+for a beforeAll or afterAll hook. For Vitest, they are the tests of TEST that it reports as failed to a reporter which the
+tool adds. That one and Vitest's default reporter replace those in your configuration. For any other file, they are the
+lines that it prints as \`FAIL\`, two spaces and the check's name, which ends at the next two spaces. A name that the
+unchanged copy also printed does not count. Check that those are the tests of the planted behaviour. A run that fails but
+names no failed test, as a plant that stops the file from loading does, or a \`bun test\` or Vitest run that ends before its
+summary, is CRASHED. That line gives the run's last line, or Vitest's first error outside a test, and the plant counts as
+not caught.
 When a run ends, the tool ends the processes that the run left, except one in a process group of its own, such as one
 started with \`detached: true\`. Once a plant was caught, the unchanged copy runs again after the last plant. If it fails
 then, a failed test left something outside its copy or a test does not always pass, so a CAUGHT line can be wrong and
@@ -72,22 +78,179 @@ const BUN_FAILED = /^\(fail\) (.+?)(?: \[\d+(?:\.\d+)?m?s\])?$/gm; // bun test's
 const BUN_HOOK = /(?:^| > )\(unnamed\)$/; // the name on that line when a beforeAll or afterAll hook failed
 const BUN_PASSED = /^ *(\d+) pass\r?$/gm; // bun test's count of passed tests
 const BUN_RAN = /^Ran \d+ tests? across /m; // bun test's last line, missing when the code ended the run early
+const BUN_UNMATCHED = /^error: regex .* matched 0 tests\. Searched /m;
 // A failed check of a TEST that prints its own lines, such as "FAIL  totals match  expected 3, got 4"
 const FAILED_CHECK = /^FAIL {2}(\S.*?)(?: {2}|$)/gm;
 
-// Whether the unchanged copy's run can be scored against. An exit of 0 is not enough for bun test, which also gives
-// it when every test is skipped or when the code under test exits while it loads.
-const baselineOutcome = ({ output, status }: RunResult, isBunTest: boolean) => {
-  const passed = Option.contains(status, 0);
-  if (!isBunTest) return passed ? "ready" : "failed";
-  if (passed) {
+// What a run says about its tests.
+interface Results {
+  readonly failed: ReadonlyArray<string>;
+  // False when the code ended the run before its summary.
+  readonly finished: boolean;
+  // Whether no test ran although nothing went wrong.
+  readonly empty: boolean;
+  // The line for a run that fails without naming a failed test.
+  readonly last: string;
+}
+
+// The one place that knows how to start a kind of TEST and how to read its result.
+interface Runner {
+  readonly name: string;
+  // The command that runs TEST, as a path from the run's folder. A runner can write its own report to `report`.
+  readonly command: (run: {
+    readonly copy: string;
+    readonly folder: string;
+    readonly test: string;
+    readonly report: string;
+  }) => ReadonlyArray<string>;
+  readonly read: (run: RunResult) => Results;
+}
+
+const unique = (names: ReadonlyArray<string>) => [...new Set(names)];
+
+const matches = (text: string, pattern: RegExp) =>
+  unique([...text.matchAll(pattern)].map((match) => match[1] ?? ""));
+
+const lastLine = (output: string) =>
+  (splitLines(output.trim()).at(-1) ?? "no output").trim();
+
+const bunTest: Runner = {
+  name: "bun test",
+  command: ({ test }) => [process.execPath, "test", test],
+  read: ({ output, status }) => {
+    const finished = BUN_RAN.test(output);
     const passes = [...output.matchAll(BUN_PASSED)].at(-1)?.[1];
-    return BUN_RAN.test(output) && Number(passes ?? 0) > 0 ? "ready" : "empty";
+    return {
+      failed: matches(output, BUN_FAILED).filter(
+        (name) => !BUN_HOOK.test(name),
+      ),
+      finished,
+      // It also exits 0 when every test is skipped or when the code under test exits while it loads.
+      empty: Option.contains(status, 0)
+        ? !finished || Number(passes ?? 0) === 0
+        : Option.contains(status, 1) && BUN_UNMATCHED.test(output),
+      last: lastLine(output),
+    };
+  },
+};
+
+// A TEST that is a program of its own and prints its own lines.
+const script: Runner = {
+  name: "the script",
+  command: ({ test }) => [process.execPath, test],
+  read: ({ output }) => ({
+    failed: matches(output, FAILED_CHECK),
+    finished: true,
+    empty: false,
+    last: lastLine(output),
+  }),
+};
+
+// The reporter that Vitest loads beside its own. It adds a line to the report when a test of TEST ends and one when the
+// run ends, so that a run that the tool stops has still named the tests that failed before. Vitest takes TEST as a part
+// of a path, so it can run other files too.
+// It also removes VP_VERSION, which `vp` sets and which makes Oxlint ignore .oxlintrc.json, before a test starts.
+const vitestReporter = (test: string, report: string) => `
+import { appendFileSync, realpathSync } from "node:fs";
+delete process.env.VP_VERSION;
+const test = realpathSync(${JSON.stringify(test)});
+const write = (state, text) =>
+  appendFileSync(${JSON.stringify(report)}, JSON.stringify([state, text.replace(/\\s+/g, " ").trim()]) + "\\n");
+export default class {
+  onTestCaseResult(testCase) {
+    if (realpathSync(testCase.module.moduleId) === test) write(testCase.result().state, testCase.fullName);
   }
-  return Option.contains(status, 1) &&
-    /^error: regex .* matched 0 tests\. Searched /m.test(output)
-    ? "empty"
-    : "failed";
+  onTestRunEnd(modules, unhandled) {
+    const suites = modules.flatMap((module) => [module, ...module.children.allSuites()]);
+    write("end", [...suites.flatMap((suite) => suite.errors()), ...unhandled][0]?.message ?? "");
+  }
+}
+`;
+const reportLine = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Tuple([Schema.String, Schema.String])),
+  { onExcessProperty: "error" },
+);
+
+// The packages that can run a Vitest file, with the program each one brings and its arguments. Vite+ comes first.
+const VITEST_PROGRAMS = [
+  ["vite-plus/bin/vp", ["test", "run"]],
+  ["vitest/vitest.mjs", ["run"]],
+] as const;
+
+// `program` is a path from ROOT.
+const vitest = (program: string, args: ReadonlyArray<string>): Runner => ({
+  name: "Vitest",
+  command: ({ copy, folder, test, report }) => {
+    const reporter = `${report}.mjs`;
+    fs.writeFileSync(reporter, vitestReporter(path.join(folder, test), report));
+    return [
+      process.execPath,
+      "--bun",
+      path.join(copy, program),
+      ...args,
+      test,
+      "--reporter=default",
+      `--reporter=${reporter}`,
+    ];
+  },
+  read: ({ output, report, status }) => {
+    const lines = splitLines(report).flatMap((line) =>
+      Option.toArray(reportLine(line)),
+    );
+    const named = (wanted: string) =>
+      lines.filter(([state]) => state === wanted).map(([, text]) => text);
+    const end = named("end").at(-1);
+    return {
+      failed: unique(named("failed")),
+      finished: end !== undefined,
+      empty:
+        Option.contains(status, 0) &&
+        (end === undefined || named("passed").length === 0),
+      last: end || lastLine(output),
+    };
+  },
+});
+
+// The names that `bun test` itself looks for.
+const isBunTestFile = (test: string) => /[._](?:test|spec)\.[^.]+$/.test(test);
+
+const VITEST_IMPORTS = ["vitest", "vite-plus/test", "@effect/vitest"];
+
+// The modules that TEST imports. A file that Bun can't read as code has none, and its own run says what is wrong.
+const importsOf = (test: string) => {
+  try {
+    return new Bun.Transpiler({ loader: test.endsWith("ts") ? "ts" : "tsx" })
+      .scanImports(fs.readFileSync(test, "utf8"))
+      .filter(({ kind }) => kind === "import-statement")
+      .map((found) => found.path);
+  } catch {
+    return [];
+  }
+};
+
+// The runner for TEST, or none when it needs Vitest and ROOT doesn't hold it. `bun test` can run a file that imports
+// Vitest, so one that imports `bun:test` as well stays there.
+const runnerOf = (test: string, root: string): Option.Option<Runner> => {
+  const imports = importsOf(test);
+  if (
+    imports.includes("bun:test") ||
+    !VITEST_IMPORTS.some((name) => imports.includes(name))
+  ) {
+    return Option.some(isBunTestFile(test) ? bunTest : script);
+  }
+  const folders = [path.dirname(test)];
+  while (folders[0] !== undefined && folders[0] !== root) {
+    folders.unshift(path.dirname(folders[0]));
+  }
+  for (const [file, args] of VITEST_PROGRAMS) {
+    const program = folders
+      .map((folder) => path.join(folder, "node_modules", file))
+      .findLast(isFile);
+    if (program !== undefined) {
+      return Option.some(vitest(path.relative(root, program), args));
+    }
+  }
+  return Option.none();
 };
 
 // How a run of the unchanged copy that failed ended.
@@ -205,16 +368,6 @@ const count = (text: string, part: string) =>
 const applies = (original: string, old: string, replacement: string) =>
   count(original, old) === 1 && old !== replacement;
 
-const unique = (names: ReadonlyArray<string>) => [...new Set(names)];
-
-// The names of the failed tests in a run's output.
-const failedTests = (output: string, isBunTest: boolean) =>
-  unique(
-    [...output.matchAll(isBunTest ? BUN_FAILED : FAILED_CHECK)].map(
-      (match) => match[1] ?? "",
-    ),
-  ).filter((name) => !isBunTest || !BUN_HOOK.test(name));
-
 // The line for a run with failed tests.
 const caughtLine = (label: string, names: ReadonlyArray<string>) => {
   const more =
@@ -226,14 +379,13 @@ const caughtLine = (label: string, names: ReadonlyArray<string>) => {
 // early.
 const outcome = (
   label: string,
-  output: string,
+  runner: Runner,
+  { finished, last }: Results,
   names: ReadonlyArray<string>,
-  finished: boolean,
 ) => {
   if (names.length === 0 || !finished) {
-    const last = splitLines(output.trim()).at(-1) ?? "no output";
-    const reason = finished ? "no test failed" : "bun test ended early";
-    return `CRASHED ${label}: ${reason}, the run ended with: ${last.trim()}`;
+    const reason = finished ? "no test failed" : `${runner.name} ended early`;
+    return `CRASHED ${label}: ${reason}, the run ended with: ${last}`;
   }
   return caughtLine(label, names);
 };
@@ -403,23 +555,9 @@ const writePlantedFile = (copy: string, relPath: string, text: string) => {
   fs.writeFileSync(targetReal, text);
 };
 
-// The names that `bun test` itself looks for.
-const isBunTestFile = (test: string) => /[._](?:test|spec)\.[^.]+$/.test(test);
-
-// The command that runs TEST from a folder, by its kind.
-const command = (
-  folder: string,
-  test: string,
-  testArguments: ReadonlyArray<string>,
-) => [
-  process.execPath,
-  ...(isBunTestFile(test) ? ["test"] : []),
-  `./${path.relative(folder, test)}`,
-  ...testArguments,
-];
-
 // TEST's environment, with plain output. A variable that holds a path under ROOT, as PWD and npm's do, points into the
-// copy instead, so that a TEST that writes there leaves the original alone.
+// copy instead, so that a TEST that writes there leaves the original alone. VP_VERSION goes, because a tool that `vp`
+// started passes it on and Oxlint then ignores .oxlintrc.json.
 const testEnvironment = (
   environment: Machine["Service"]["environment"],
   root: string,
@@ -445,6 +583,7 @@ const testEnvironment = (
     NO_COLOR: "1",
   };
   delete result["FORCE_COLOR"];
+  delete result["VP_VERSION"];
   return result;
 };
 
@@ -464,6 +603,8 @@ interface RunResult {
   readonly status: Option.Option<number>;
   readonly stopped: Option.Option<Stopped>;
   readonly output: string;
+  // What the runner's command wrote to its report, or nothing.
+  readonly report: string;
   readonly cpuSeconds: Option.Option<number>;
   // The most memory that a reading found.
   readonly peakBytes: number;
@@ -483,6 +624,7 @@ const run = (
   root: string,
   folder: string,
   test: string,
+  runner: Runner,
   mutation: Option.Option<Mutation>,
   testArguments: ReadonlyArray<string>,
   copyName: string,
@@ -500,6 +642,7 @@ const run = (
     const copy = path.join(scratch, copyName);
     const fresh = path.join(scratch, `${copyName}.fresh`);
     const outputFile = path.join(scratch, "output");
+    const report = path.join(scratch, `${copyName}.report`);
     const cwd = path.join(copy, path.relative(root, folder));
     const started = yield* Effect.try({
       try: () => {
@@ -507,13 +650,19 @@ const run = (
         if (Option.isSome(mutation)) {
           writePlantedFile(copy, mutation.value.relPath, mutation.value.text);
         }
-        const passed = testArguments.map((argument) =>
-          argument.replaceAll(FRESH, fresh),
-        );
+        const command = [
+          ...runner.command({
+            copy,
+            folder: cwd,
+            test: `./${path.relative(folder, test)}`,
+            report,
+          }),
+          ...testArguments.map((argument) => argument.replaceAll(FRESH, fresh)),
+        ];
         // One file takes both streams, so the output keeps the order TEST wrote it in.
         const fd = fs.openSync(outputFile, "w");
         try {
-          return Bun.spawn(command(folder, test, passed), {
+          return Bun.spawn(command, {
             cwd,
             env: testEnvironment(machine.environment, root, copy, cwd),
             stdin: "inherit",
@@ -566,7 +715,10 @@ const run = (
       Option.fromNullishOr(usage),
       (used) => (Number(used.cpuTime.user) + Number(used.cpuTime.system)) / 1e6,
     );
-    const output = new TextDecoder().decode(fs.readFileSync(outputFile));
+    const texts = {
+      output: new TextDecoder().decode(fs.readFileSync(outputFile)),
+      report: fs.existsSync(report) ? fs.readFileSync(report, "utf8") : "",
+    };
     if (typeof ended === "string") {
       return {
         status: Option.none(),
@@ -577,7 +729,7 @@ const run = (
               ? `took more than ${String(limits.seconds)} s`
               : `held more than ${gigabytes(limits.bytes)} of memory`,
         }),
-        output,
+        ...texts,
         cpuSeconds,
         peakBytes,
       } satisfies RunResult;
@@ -590,7 +742,7 @@ const run = (
     return {
       status: Option.some(status),
       stopped: Option.none(),
-      output,
+      ...texts,
       cpuSeconds,
       peakBytes,
     } satisfies RunResult;
@@ -710,7 +862,14 @@ export const main = (argv: ReadonlyArray<string>) =>
     }
     const here = resolved(process.cwd());
     const folder = isUnder(here, root) ? here : root;
-    const isBunTest = isBunTestFile(test);
+    const found = runnerOf(test, root);
+    if (Option.isNone(found)) {
+      yield* stdio.err(
+        `${test} imports Vitest, but no node_modules under ${root} holds vite-plus or vitest for it. Give the folder that does as ROOT.\n`,
+      );
+      return 2;
+    }
+    const runner = found.value;
     if (keepGit && isFile(path.join(root, ".git"))) {
       yield* stdio.err(
         `${path.join(root, ".git")} is a file, as in a linked worktree, so each copy would share its index and branches. ` +
@@ -774,6 +933,7 @@ export const main = (argv: ReadonlyArray<string>) =>
           root,
           folder,
           test,
+          runner,
           mutation,
           testArguments,
           copyName,
@@ -817,14 +977,14 @@ export const main = (argv: ReadonlyArray<string>) =>
         return 2;
       }
       const result = unchanged.success;
-      const baseline = baselineOutcome(result, isBunTest);
-      if (baseline === "empty") {
+      const baseline = runner.read(result);
+      if (baseline.empty) {
         yield* stdio.err(
           "No tests ran: check the filter, skipped tests, and whether the code exits when it is imported.\n",
         );
         return 2;
       }
-      if (baseline === "failed") {
+      if (!Option.contains(result.status, 0)) {
         yield* stdio.err(
           `the unchanged copy fails, so a failing plant would prove nothing. Its run ${ending(result)}\n`,
         );
@@ -841,7 +1001,9 @@ export const main = (argv: ReadonlyArray<string>) =>
         ),
       };
       // The unchanged copy passed, so a failed test that it names is only text that a passing test printed.
-      const printed = new Set(failedTests(result.output, isBunTest));
+      const printed = new Set(baseline.failed);
+      const newlyFailed = ({ failed }: Results) =>
+        failed.filter((name) => !printed.has(name));
       const scored = resolvedPlants.filter((plant) => plant.label !== rule);
       const relativeTarget = (file: string) =>
         path.relative(folder, file).split(path.sep).join("/");
@@ -940,26 +1102,20 @@ export const main = (argv: ReadonlyArray<string>) =>
           continue;
         }
         const { status, stopped, output } = planted.success;
-        const finished = !isBunTest || BUN_RAN.test(output);
+        let results = runner.read(planted.success);
         if (Option.isSome(stopped)) {
           const { verdict, reason } = stopped.value;
           // A linter's run has to end by itself, because its exit status says whether it worked.
-          const names =
-            rule === undefined
-              ? failedTests(output, isBunTest).filter(
-                  (name) => !printed.has(name),
-                )
-              : [];
+          const names = rule === undefined ? newlyFailed(results) : [];
           caught += names.length > 0 ? 1 : 0;
           yield* stdio.out(
             names.length > 0
               ? `${caughtLine(label, names)}, and the run was stopped because it ${reason}\n`
               : `${verdict} ${label}: the run ${reason}${rule === undefined ? " and no test had failed" : ""}, so it doesn't count as caught\n`,
           );
-        } else if (Option.contains(status, 0) && finished) {
+        } else if (Option.contains(status, 0) && results.finished) {
           yield* stdio.out(`MISSED ${label}\n`);
         } else {
-          let evidence = output;
           if (rule !== undefined) {
             const target = relativeTarget(targetFile);
             const diagnostics = splitLines(output).filter((line) => {
@@ -973,12 +1129,15 @@ export const main = (argv: ReadonlyArray<string>) =>
               );
               continue;
             }
-            evidence = diagnostics.join("\n");
+            results = {
+              ...runner.read({
+                ...planted.success,
+                output: diagnostics.join("\n"),
+              }),
+              finished: results.finished,
+            };
           }
-          const names = failedTests(evidence, isBunTest).filter(
-            (name) => !printed.has(name),
-          );
-          const line = outcome(label, evidence, names, finished);
+          const line = outcome(label, runner, results, newlyFailed(results));
           caught += line.startsWith("CAUGHT ") ? 1 : 0;
           yield* stdio.out(`${line}\n`);
         }
@@ -986,7 +1145,7 @@ export const main = (argv: ReadonlyArray<string>) =>
       if (caught > 0) {
         // Runs share what is outside their copies, so a failed test can make the next one fail too.
         const again = yield* runCopy(Option.none(), unchangedLimits);
-        if (baselineOutcome(again, isBunTest) !== "ready") {
+        if (!Option.contains(again.status, 0) || runner.read(again).empty) {
           yield* stdio.err(
             "the unchanged copy passed before the first plant and fails after the last, so a CAUGHT line can be wrong. " +
               "A failed test left something outside its copy, such as a row in a database or a running server, or a test doesn't always pass. " +

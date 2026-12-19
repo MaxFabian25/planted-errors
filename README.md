@@ -1,6 +1,6 @@
 # planted-errors
 
-Put one deliberate mistake at a time in a copy of your code, run a test file on each copy, and see which mistakes your tests miss. The tool is written in [Effect](https://effect.website) and runs your tests with `bun test`.
+Put one deliberate mistake at a time in a copy of your code, run a test file on each copy, and see which mistakes your tests miss. The tool is written in [Effect](https://effect.website) and runs your tests with `bun test` or [Vitest](https://vitest.dev).
 
 ## Example
 
@@ -58,7 +58,7 @@ test("cancels a slow request", async () => {
 
 ## Install
 
-You need [Bun](https://bun.sh) 1.4.5 or later.
+You need [Bun](https://bun.sh) 1.4.5 or later. Test files for Vitest also need Vitest 3 or later in your project, or [Vite+](https://viteplus.dev), which contains it. The tool is tested with Vitest 5.1.2 and Vite+ 1.11.1.
 
 ```bash
 bun add --dev planted-errors
@@ -72,7 +72,7 @@ planted-errors [--keep-git] [--lint-control=RULE] SOURCE TEST PLANTS_JSON [ROOT]
 
 `ROOT` is the folder that the tool copies. It defaults to the folder that holds `SOURCE`. Set it to your project's folder, as the `.` in the example does, when the code or its test imports packages or files from outside the source's folder.
 
-The test runs in the copy of the folder you're in, so it finds the same `bunfig.toml`, `.env` and fixtures as your own `bun test` run. If that folder is outside `ROOT`, the test runs in the copy of `ROOT`.
+The test runs in the copy of the folder you're in, so it finds the same `bunfig.toml`, `.env` and fixtures as your own test run. If that folder is outside `ROOT`, the test runs in the copy of `ROOT`.
 
 Each entry in `PLANTS_JSON` is `[label, old, new]`. The tool replaces `old` with `new` in `SOURCE`, and `old` must occur there exactly once. Add a path relative to `ROOT` as a fourth item to plant the mistake in another file.
 
@@ -80,10 +80,15 @@ Run `planted-errors` without arguments to print the full reference.
 
 ### Supported test files
 
-| `TEST`                                            | Command         | Failed tests are read from       |
-| ------------------------------------------------- | --------------- | -------------------------------- |
-| `*.test.*`, `*_test.*`, `*.spec.*`, or `*_spec.*` | `bun test TEST` | Bun's `(fail)` lines             |
-| any other file                                    | `bun TEST`      | lines that read `FAIL  the name` |
+The modules that the test file itself imports decide how it runs:
+
+| `TEST`                                                      | Command                                                                              | Failed tests are read from           |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------ |
+| imports `vitest`, `vite-plus/test` or `@effect/vitest`      | `vp test run TEST` when `ROOT` holds Vite+, otherwise `vitest run TEST`, both on Bun | a Vitest reporter that the tool adds |
+| any other `*.test.*`, `*_test.*`, `*.spec.*`, or `*_spec.*` | `bun test TEST`                                                                      | Bun's `(fail)` lines                 |
+| any other file                                              | `bun TEST`                                                                           | lines that read `FAIL  the name`     |
+
+A file that imports `bun:test` never runs under Vitest.
 
 ### Results
 
@@ -100,19 +105,21 @@ Check that the tests named after `CAUGHT` are the ones that cover the planted mi
 
 The tool runs the unchanged copy first, and again at the end if it caught a mistake. If that last run fails, something other than a mistake made a test fail, so the tool gives no score.
 
-The exit code is 0 when every mistake was caught and 1 when one wasn't. It is 2 when the arguments are wrong, or when the unchanged code fails its tests or `bun test` runs none of them.
+The exit code is 0 when every mistake was caught and 1 when one wasn't. It is 2 when the arguments are wrong, or when the unchanged code fails its tests or none of them runs.
 
 ## Limits
 
 - You write each mistake yourself. To generate them across a whole codebase, use a mutation-testing tool such as [StrykerJS](https://stryker-mutator.io).
-- `bun test` runs the test files, so settings for Vitest or Jest have no effect.
+- Vitest uses your configuration, except that the tool replaces its reporters. The copies hold your `node_modules` with Vitest's caches, so a run doesn't change the originals.
+- Vitest loads a file whose import names an export that is missing. A mistake that removes an export is then `CAUGHT` by the tests that use it, while `bun test` can't load the file and the mistake is `CRASHED`.
 - The copies leave out `.git`. Use `--keep-git` when a test needs the repository's history.
 - The copies hold your other files, `.env` included. They're in your temporary folder, and the tool deletes them when it ends or you press Ctrl-C.
 - A test changes only its copy when it writes inside `ROOT` through a relative path or a variable such as `PWD`. A test that writes to an absolute path from your code, your tests or `.env` changes the original file, and so does one that uses a URL such as `file:/...`.
 - Every run shares what is outside `ROOT`, such as a database. If a test fails before it cleans up there, what it leaves can make the next result wrong. The last run of the unchanged copy notices this only when the leftovers make a test fail.
 - An absolute symlink, or one that leads out of `ROOT`, stops the run. In a workspace, use the workspace's folder as `ROOT`.
 - A planted mistake can make a test loop and allocate for ever. The tool checks the memory of each run five times a second, so a run can pass the limit for a moment. It doesn't count a process in a process group of its own, such as one started with `detached: true`.
-- A stopped run has no exit code, so the tool judges it by its printed lines alone. A passing test that prints a line such as `(fail) my text`, which the unchanged copy doesn't print, then looks like a failed test.
+- A stopped run has no exit code, so the tool judges a `bun test` run by its printed lines alone. A passing test that prints a line such as `(fail) my text`, which the unchanged copy doesn't print, then looks like a failed test.
+- Vitest reports a failed test a moment after it ends. When a mistake fails one test and makes the next one loop without a pause, that report never comes, and the mistake is `TIMED OUT` instead of `CAUGHT`.
 - A loop that JavaScript ends by itself with an error, such as a string that grows too long, can be `CAUGHT` in one run and `OUT OF MEMORY` in the next. It depends on which limit it reaches first.
 - The tool hasn't been tested on Windows, and it doesn't limit memory there.
 
