@@ -1,0 +1,1314 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { Effect, Layer, Option } from "effect";
+import { recordingStdio, splitLines } from "../src/stdio.ts";
+import {
+  cloneSnapshot,
+  estimate,
+  fixed1,
+  Machine,
+  main,
+} from "../src/plant.ts";
+
+const REPO = path.resolve(import.meta.dir, "..");
+const SCRIPT = path.join(REPO, "src/plant.ts");
+const BUNDLE = path.join(REPO, "dist/planted-errors.js");
+const unix = process.platform === "win32" ? test.skip : test;
+
+const SOURCE =
+  "export const double = (n: number) => n * 2;\nexport const label = (n: number) => `n=${n}`;\n";
+const TEST =
+  'import { expect, test } from "bun:test";\nimport { double } from "./value.ts";\n' +
+  'test("doubles", () => {\n  expect(double(3)).toBe(6);\n});\ntest("runs", () => {});\n';
+const CHECKS =
+  'import * as fs from "node:fs";\nimport * as path from "node:path";\nimport { double, label } from "./value.ts";\n' +
+  "const evidence = process.argv[2] ?? '';\nfs.mkdirSync(evidence);\n" +
+  'console.log("ERROR: the fixture was slow to answer");\n' +
+  "const checks: Array<[string, boolean, string]> = [\n" +
+  '  ["doubles a number", double(3) === 6, `got ${double(3)}`],\n  ["labels", label(1) === "n=1", ""],\n' +
+  '  ["takes its second argument", JSON.stringify(process.argv.slice(3)) === \'["--strict"]\', ""],\n' +
+  '  ["its folder is outside the copy", path.relative(process.cwd(), path.resolve(evidence)).startsWith(".."), ""],\n];\n' +
+  'for (const [name, passed, detail] of checks) console.log(`${passed ? "PASS" : "FAIL"}  ${name}` + (passed ? "" : `  ${detail}`));\n' +
+  "process.exit(checks.every(([, passed]) => passed) ? 0 : 1);\n";
+const TRIPLED = ["triples", "n * 2", "n * 3"];
+
+let base = "";
+let root = "";
+
+beforeEach(() => {
+  base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "plant-test-")));
+  root = path.join(base, "project");
+  fs.mkdirSync(path.join(root, "code"), { recursive: true });
+  fs.writeFileSync(path.join(root, "code/value.ts"), SOURCE);
+  fs.writeFileSync(path.join(root, "code/value.test.ts"), TEST);
+});
+
+afterEach(() => {
+  fs.rmSync(base, { recursive: true, force: true });
+});
+
+const writePlants = (plants: unknown) => {
+  const file = path.join(base, "plants.json");
+  fs.rmSync(file, { force: true });
+  if (plants !== null) {
+    fs.writeFileSync(
+      file,
+      typeof plants === "string" ? plants : JSON.stringify(plants),
+    );
+  }
+  return file;
+};
+
+// The caller's environment with these variables added. A caller that adds any lacks NO_COLOR, as a session that
+// forces colour does.
+const callerEnvironment = (added?: Record<string, string>) => {
+  const environment: Record<string, string | undefined> = {
+    ...process.env,
+    ...added,
+  };
+  if (added !== undefined) {
+    delete environment["NO_COLOR"];
+  }
+  return environment;
+};
+
+// Runs the script as a caller does, on a plants file that holds this list, this text or, for null, on none.
+const plant = (
+  plants: unknown,
+  rest: ReadonlyArray<string> = [],
+  options: {
+    test?: string;
+    source?: string;
+    script?: string;
+    env?: Record<string, string>;
+    cwd?: string;
+  } = {},
+) => {
+  const file = writePlants(plants);
+  const done = Bun.spawnSync(
+    [
+      process.execPath,
+      "--no-env-file",
+      options.script ?? SCRIPT,
+      path.join(root, "code", options.source ?? "value.ts"),
+      path.join(root, "code", options.test ?? "value.test.ts"),
+      file,
+      ...rest,
+    ],
+    {
+      cwd: options.cwd ?? REPO,
+      env: callerEnvironment(options.env),
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  return {
+    status: done.exitCode,
+    lines: splitLines(done.stdout.toString()),
+    error: done.stderr.toString(),
+  };
+};
+
+// Runs main in this process on a stand-in machine, with stdout and stderr in one list in the order written.
+const plantWith = async (
+  plants: unknown,
+  machine: Partial<Machine["Service"]>,
+  options: { test?: string; source?: string } = {},
+) => {
+  const file = writePlants(plants);
+  const stdio = recordingStdio();
+  const layer = Layer.succeed(
+    Machine,
+    Machine.of({
+      loadAverage: () => Option.some(0.5),
+      cpuCount: () => Option.some(4),
+      limitSeconds: 1800,
+      environment: { ...process.env },
+      ...machine,
+    }),
+  );
+  const status = await Effect.runPromise(
+    main([
+      path.join(root, "code", options.source ?? "value.ts"),
+      path.join(root, "code", options.test ?? "value.test.ts"),
+      file,
+    ]).pipe(Effect.provide(Layer.merge(layer, stdio.layer))),
+  );
+  return { status, lines: splitLines(stdio.text()) };
+};
+
+// The command that runs the script on the project's value.ts with these plants.
+const toolOn = (plants: unknown) => [
+  process.execPath,
+  "--no-env-file",
+  SCRIPT,
+  path.join(root, "code/value.ts"),
+  path.join(root, "code/value.test.ts"),
+  writePlants(plants),
+];
+
+// Code that starts another program, writes both process numbers to a file and then hangs.
+const hang = (file: string) =>
+  `await Bun.write(${JSON.stringify(file)}, \`\${process.pid} \${Bun.spawn(["sleep", "60"]).pid}.\`);\nawait Bun.sleep(60_000);\n`;
+
+const hanging = (file: string) =>
+  TEST.replace('test("doubles", () =>', 'test("doubles", async () =>').replace(
+    "  expect(",
+    `${hang(file)}  expect(`,
+  );
+
+// The process numbers that `hang` wrote, once they are there. The file goes, so that the next run writes a new one.
+const startedPids = async (file: string) => {
+  let text = "";
+  while (!text.endsWith(".")) {
+    await Bun.sleep(20);
+    text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  }
+  fs.rmSync(file);
+  return text.slice(0, -1).split(" ").map(Number);
+};
+
+// Whether a process ends within two seconds. A killed one stays listed until the system has collected it.
+const ended = async (pid: number) => {
+  for (let tries = 0; tries < 100; tries += 1) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    await Bun.sleep(20);
+  }
+  return false;
+};
+
+describe("baseline coverage", () => {
+  const ts = { source: "value.ts", test: "value.test.ts" };
+  const empty = "No tests ran: ";
+
+  const forced = { ...ts, env: { FORCE_COLOR: "1" } };
+  for (const [label, file, args] of [
+    ["skipped", TEST.replaceAll("test(", "test.skip("), []],
+    ["unmatched", TEST, ["--", "-t", "absent", "--pass-with-no-tests"]],
+  ] as const) {
+    test(`Bun with forced colour stops on ${label} tests`, () => {
+      fs.writeFileSync(path.join(root, "code/value.test.ts"), file);
+      const result = plant([TRIPLED], args, forced);
+      expect([result.status, result.lines]).toEqual([2, []]);
+      expect(result.error).toContain(empty);
+    });
+  }
+
+  test("Bun with forced colour still names the failing test", () => {
+    const result = plant([TRIPLED], [], forced);
+    expect([result.status, result.lines]).toEqual([
+      0,
+      ["CAUGHT triples: doubles failed", "1 of 1 plants caught"],
+    ]);
+  });
+
+  test("Bun must execute a test, including when a filter matches nothing", () => {
+    expect(plant([TRIPLED], ["--", "-t", "doubles"], ts).status).toBe(0);
+    for (const [file, args] of [
+      [TEST, ["--", "-t", "unmatched"]],
+      ["export const empty = true;", []],
+      [TEST.replaceAll("test(", "test.skip("), []],
+    ] as const) {
+      fs.writeFileSync(path.join(root, "code/value.test.ts"), file);
+      const result = plant([TRIPLED], args, ts);
+      expect([result.status, result.lines]).toEqual([2, []]);
+      expect(result.error).toContain(empty);
+    }
+  });
+
+  test("code that exits while it loads stops the run, and a plant that makes it exit is not missed", () => {
+    const exits = ["exits", "n * 2;\n", "n * 2;\nprocess.exit(0);\n"];
+    const planted = plant([exits]);
+    expect([planted.status, planted.lines.length]).toEqual([1, 2]);
+    expect(planted.lines[0]).toStartWith("CRASHED exits: bun test ended early");
+    fs.writeFileSync(
+      path.join(root, "code/value.ts"),
+      `${SOURCE}process.exit(0);\n`,
+    );
+    const result = plant([TRIPLED]);
+    expect([result.status, result.lines]).toEqual([2, []]);
+    expect(result.error).toContain(empty);
+  });
+
+  test("Bun preserves the failure when every selected test fails", () => {
+    fs.writeFileSync(
+      path.join(root, "code/value.ts"),
+      SOURCE.replace("n * 2", "n * 4"),
+    );
+    const result = plant([TRIPLED], ["--", "-t", "doubles"], ts);
+    expect([result.status, result.lines]).toEqual([2, []]);
+    expect(result.error).toContain("(fail) doubles");
+    expect(result.error).not.toContain(empty);
+  });
+
+  const lint = { source: ".ignored/value.ts", test: ".ignored/lint.ts" };
+  const control = ["no-debugger", "n * 2", "{ debugger; return n * 2; }"];
+  const cases = [TRIPLED, control];
+  const flag = ["--lint-control=no-debugger"];
+  const setup = (checker: string) => {
+    const dir = path.join(root, "code/.ignored");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "value.ts"), SOURCE);
+    fs.writeFileSync(path.join(dir, "lint.ts"), checker);
+    fs.writeFileSync(path.join(dir, ".oxlintrc.json"), "{}");
+  };
+
+  test("a real lint control runs in a visible copy before scoring only the remaining plants", () => {
+    setup(String.raw`
+      import { basename } from "node:path";
+      if (basename(process.cwd()).startsWith(".")) process.exit(0);
+      const run = Bun.spawnSync([process.execPath, "--no-env-file", process.argv[2],
+        "--format", "unix", "-c", ".oxlintrc.json", "-D", "no-debugger", "value.ts"], {timeout: 10000});
+      if (/^value\.ts:.*eslint\(no-debugger\)/m.test(run.stdout.toString())) console.log("FAIL  no-debugger  value.ts");
+      console.error(run.stderr.toString());
+      process.exit(run.exitCode ?? 2);
+    `);
+    const result = plant(
+      cases,
+      [...flag, "--", path.join(REPO, "node_modules/oxlint/bin/oxlint")],
+      lint,
+    );
+    expect([result.status, result.lines], result.error).toEqual([
+      1,
+      ["MISSED triples", "0 of 1 plants caught"],
+    ]);
+    expect(result.error).toContain("Verified lint control");
+  }, 30000);
+
+  test("after the control, only an exit-one diagnostic on the tested path earns credit", () => {
+    for (const [status, target] of [
+      [2, "value.ts"],
+      [1, "other.ts"],
+      [1, "value.ts"],
+    ] as const) {
+      setup(`const source = await Bun.file("value.ts").text();
+        if (source.includes("debugger")) {
+          console.log("FAIL  no-debugger  value.ts"); process.exit(1);
+        }
+        if (source.includes("n * 3")) {
+          console.log("FAIL  no-triples  ${target}"); process.exit(${String(status)});
+        }`);
+      const result = plant(cases, flag, lint);
+      const caught = status === 1 && target === "value.ts";
+      expect(result.error).toContain("Verified lint control");
+      expect(result.status).toBe(caught ? 0 : 1);
+      expect(result.lines[0]).toStartWith(
+        caught ? "CAUGHT triples" : "CRASHED triples",
+      );
+      expect(result.lines[1]).toBe(
+        caught ? "1 of 1 plants caught" : "0 of 1 plants caught",
+      );
+    }
+  }, 30000);
+
+  test("a silent, misdirected or broken checker cannot earn a score", () => {
+    for (const [status, message] of [
+      [0, ""],
+      [1, "FAIL  no-debugger  other.ts"],
+      [1, "FAIL  wrong  value.ts"],
+      [2, "FAIL  no-debugger  value.ts"],
+      [1, "checker crashed"],
+    ] as const) {
+      setup(`if ((await Bun.file("value.ts").text()).includes("debugger")) {
+        console.log(${JSON.stringify(message)}); process.exit(${String(status)}); }`);
+      const result = plant(cases, flag, lint);
+      expect([result.status, result.lines]).toEqual([2, []]);
+      expect(result.error).toContain("Lint control failed");
+      if (message) expect(result.error).toContain(message);
+    }
+    for (const invalid of [
+      [control],
+      [TRIPLED],
+      [...cases, control],
+      [TRIPLED, ["no-debugger", "missing", "new"]],
+    ]) {
+      expect(plant(invalid, flag, lint).status).toBe(2);
+    }
+  }, 30000);
+});
+
+describe("plant figures", () => {
+  test("the estimate multiplies the figures it prints", () => {
+    expect(estimate(0.26, Option.some(0.14), 2, 3)).toBe(
+      "The unchanged copy took 0.3 s, so 2 plants should take about 0.6 s (1 more will not apply). " +
+        "It used 0.1 CPU seconds, so they should use about 0.2.",
+    );
+    expect(estimate(0.26, Option.none(), 2, 2)).toBe(
+      "The unchanged copy took 0.3 s, so 2 plants should take about 0.6 s. " +
+        "This system counts no CPU time of child processes.",
+    );
+  });
+
+  test("one decimal rounds an exact tie to the even digit", () => {
+    expect(
+      [0.25, 0.75, 1.25, 0.35, 0.15, 2.05, 23.5, 0.04].map(fixed1),
+    ).toEqual(["0.2", "0.8", "1.2", "0.3", "0.1", "2.0", "23.5", "0.0"]);
+  });
+});
+
+describe("scoring and copies", () => {
+  test("each plant is caught, missed or not applied and the source stays as it was", () => {
+    const run = plant([
+      TRIPLED,
+      ["relabels", "n=${n}", "N=${n}"],
+      ["absent", "n * 4", "x"],
+      ["twice", "export const", "const"],
+      ["same", "n * 2", "n * 2"],
+    ]);
+    expect([run.status, run.lines], run.error).toEqual([
+      1,
+      [
+        "CAUGHT triples: doubles failed",
+        "MISSED relabels",
+        "NOT APPLIED absent: the text to replace occurs 0 times",
+        "NOT APPLIED twice: the text to replace occurs 2 times",
+        "NOT APPLIED same: the text to replace occurs 1 times and the plant changes nothing",
+        "1 of 5 plants caught",
+      ],
+    ]);
+    expect(fs.readFileSync(path.join(root, "code/value.ts"), "utf8")).toBe(
+      SOURCE,
+    );
+    const rooted = plant([TRIPLED], [root]);
+    expect([rooted.status, rooted.lines]).toEqual([
+      0,
+      ["CAUGHT triples: doubles failed", "1 of 1 plants caught"],
+    ]);
+  });
+
+  test("a bun test run that also prints a FAIL line names only its failed tests", () => {
+    fs.writeFileSync(
+      path.join(root, "code/value.test.ts"),
+      TEST.replace(
+        "  expect(",
+        '  console.log("FAIL  printed by the test");\n  expect(',
+      ),
+    );
+    const run = plant([TRIPLED]);
+    expect([run.status, run.lines]).toEqual([
+      0,
+      ["CAUGHT triples: doubles failed", "1 of 1 plants caught"],
+    ]);
+  });
+
+  test("a run that fails without a failed test is crashed and not caught", () => {
+    const hook = ["hook throws", "=> true", '=> { throw new Error("down"); }'];
+    const hooks = (name: string) =>
+      TEST.replace("{ expect, test }", `{ expect, ${name}, test }`).replace(
+        "{ double }",
+        "{ double, ready }",
+      ) + `${name}(() => { ready(); });\n`;
+    fs.writeFileSync(
+      path.join(root, "code/value.ts"),
+      `${SOURCE}export const ready = () => true;\n`,
+    );
+    for (const name of ["beforeAll", "afterAll"]) {
+      for (const grouped of [false, true]) {
+        const [imports = "", rest = ""] =
+          hooks(name).split(/(?<=value\.ts";\n)/);
+        fs.writeFileSync(
+          path.join(root, "code/value.test.ts"),
+          grouped
+            ? `${imports.replace("test }", "describe, test }")}describe("orders", () => {\n${rest}});\n`
+            : imports + rest,
+        );
+        const run = plant([hook, TRIPLED]);
+        expect([run.status, run.lines.slice(1)], run.error).toEqual([
+          1,
+          [
+            `CAUGHT triples: ${grouped ? "orders > " : ""}doubles failed`,
+            "1 of 2 plants caught",
+          ],
+        ]);
+        expect(run.lines[0]).toStartWith("CRASHED hook throws: no test failed");
+      }
+    }
+  }, 30000);
+
+  test("text that a passing test prints is no failed test, and a file that does not load fails none", () => {
+    fs.writeFileSync(
+      path.join(root, "code/value.ts"),
+      `${SOURCE}export const end = () => {};\n`,
+    );
+    fs.writeFileSync(
+      path.join(root, "code/value.test.ts"),
+      TEST.replace("{ double }", "{ double, end }").replace(
+        "  expect(",
+        '  console.log("FAIL  a sample\\n(fail) a sample");\n  end();\n  expect(',
+      ),
+    );
+    const run = plant([
+      ["exits", "=> {}", "=> process.exit(1)"],
+      [
+        "prints another name and exits",
+        "=> {}",
+        '=> { console.log("(fail) another"); process.exit(1); }',
+      ],
+      ["does not load", "export const end", "const end"],
+      ["is no code", "n * 2", "n * * 2"],
+      TRIPLED,
+    ]);
+    expect([run.status, run.lines.slice(-2)], run.error).toEqual([
+      1,
+      ["CAUGHT triples: doubles failed", "1 of 5 plants caught"],
+    ]);
+    for (const line of run.lines.slice(0, 4)) {
+      expect(line).toStartWith("CRASHED ");
+    }
+  }, 30000);
+
+  test("a caught line names three failed tests and counts the rest", () => {
+    const names = ["a", "b", "c", "d", "e"];
+    fs.writeFileSync(
+      path.join(root, "code/value.test.ts"),
+      TEST +
+        names
+          .map((name) => `test("${name}", () => expect(double(1)).toBe(2));\n`)
+          .join(""),
+    );
+    const run = plant([TRIPLED]);
+    expect([run.status, run.lines], run.error).toEqual([
+      0,
+      [
+        "CAUGHT triples: doubles, a, b and 3 more failed",
+        "1 of 1 plants caught",
+      ],
+    ]);
+  });
+
+  test("a failing unchanged copy or a file outside the root stops before any plant", () => {
+    const tripled = ["triples", "n * 5", "n * 3"];
+    const outside = plant([tripled], [path.join(root, "code/missing")]);
+    expect([outside.status, outside.lines]).toEqual([2, []]);
+    expect(outside.error).toContain("is no file under");
+    fs.writeFileSync(
+      path.join(root, "code/value.ts"),
+      SOURCE.replace("n * 2", "n * 5"),
+    );
+    const failing = plant([tripled]);
+    expect([failing.status, failing.lines]).toEqual([2, []]);
+    expect(failing.error).toContain("the unchanged copy fails");
+    expect(failing.error).toContain("exited 1 and ended with:");
+    expect(failing.error).toContain("Received: 15");
+  });
+
+  test("copies leave out .git unless kept, and a linked worktree cannot keep it", () => {
+    if (Bun.which("git") === null) {
+      return;
+    }
+    fs.writeFileSync(
+      path.join(root, "code/value.test.ts"),
+      TEST.replace(
+        "  expect(",
+        '  expect(Bun.spawnSync(["git", "ls-files", "code/value.ts"]).stdout.toString()).toBe("code/value.ts\\n");\n  expect(',
+      ),
+    );
+    for (const args of [
+      ["init", "-q"],
+      ["add", "-A"],
+    ]) {
+      Bun.spawnSync(["git", "-C", root, ...args]);
+    }
+    const without = plant([TRIPLED], [root]);
+    expect([without.status, without.lines]).toEqual([2, []]);
+    expect(without.error).toContain("the unchanged copy fails");
+    const kept = plant([TRIPLED], [root, "--keep-git"]);
+    expect([kept.status, kept.lines], kept.error).toEqual([
+      0,
+      ["CAUGHT triples: doubles failed", "1 of 1 plants caught"],
+    ]);
+    const linked = path.join(base, "linked");
+    fs.cpSync(path.join(root, "code"), path.join(linked, "code"), {
+      recursive: true,
+    });
+    fs.writeFileSync(
+      path.join(linked, ".git"),
+      `gitdir: ${path.join(root, ".git")}\n`,
+    );
+    root = linked;
+    const refused = plant([TRIPLED], [linked, "--keep-git"]);
+    expect([refused.status, refused.lines]).toEqual([2, []]);
+    expect(refused.error).toContain("is a file, as in a linked worktree");
+  });
+});
+
+describe("the folder and variables a test gets", () => {
+  // A test that passes only with the project's own bunfig.toml, .env and fixture.
+  const PROJECT_TEST = TEST.replace(
+    "  expect(",
+    '  expect([Reflect.get(globalThis, "loaded"), process.env["FACTOR"], require("node:fs").readFileSync("fixtures/six.txt", "utf8")]).toEqual(["yes", "2", "6"]);\n  expect(',
+  );
+  const project = (folder: string) => {
+    for (const [file, text] of Object.entries({
+      "bunfig.toml": '[test]\npreload = ["./setup.ts"]\n',
+      "setup.ts": 'Reflect.set(globalThis, "loaded", "yes");\n',
+      ".env": "FACTOR=2\n",
+      "fixtures/six.txt": "6",
+    })) {
+      fs.mkdirSync(path.dirname(path.join(folder, file)), { recursive: true });
+      fs.writeFileSync(path.join(folder, file), text);
+    }
+    fs.writeFileSync(path.join(root, "code/value.test.ts"), PROJECT_TEST);
+  };
+  const caught = [
+    0,
+    ["CAUGHT triples: doubles failed", "1 of 1 plants caught"],
+  ];
+
+  test("a test finds bunfig.toml, .env and fixtures in ROOT, from inside it or outside", () => {
+    project(root);
+    for (const cwd of [root, REPO]) {
+      const run = plant([TRIPLED], [root], { cwd });
+      expect([run.status, run.lines], run.error).toEqual(caught);
+    }
+  });
+
+  test("a package in a workspace is tested from its own folder", () => {
+    project(path.join(root, "code"));
+    const run = plant([TRIPLED], [root], { cwd: path.join(root, "code") });
+    expect([run.status, run.lines], run.error).toEqual(caught);
+    expect(plant([TRIPLED], [root], { cwd: root }).status).toBe(2);
+  });
+
+  test("each name that bun test looks for runs as a bun test", () => {
+    for (const name of ["a.spec.ts", "a_test.ts", "a_spec.ts"]) {
+      fs.writeFileSync(path.join(root, "code", name), TEST);
+      const run = plant([TRIPLED], [], { test: name });
+      expect([run.status, run.lines], run.error).toEqual(caught);
+    }
+  });
+
+  test("PWD is the folder the test runs in, also for a caller outside ROOT", () => {
+    fs.writeFileSync(
+      path.join(root, "code/value.test.ts"),
+      TEST.replace(
+        "  expect(",
+        '  expect(require("node:fs").realpathSync(process.env["PWD"])).toBe(process.cwd());\n  expect(',
+      ),
+    );
+    for (const cwd of [REPO, path.join(root, "code")]) {
+      const run = plant([TRIPLED], [root], { cwd, env: { PWD: cwd } });
+      expect([run.status, run.lines], run.error).toEqual(caught);
+    }
+  });
+
+  test("a test that writes to a path from its variables leaves the original alone", () => {
+    const notes = path.join(root, "notes.txt");
+    const data = path.join(root, "code/data.txt");
+    const outside = path.join(base, "outside.txt");
+    for (const file of [notes, data, outside]) {
+      fs.writeFileSync(file, "mine\n");
+    }
+    const link = path.join(base, "link");
+    fs.symlinkSync(root, link);
+    fs.writeFileSync(
+      path.join(root, "code/value.test.ts"),
+      'import * as fs from "node:fs";\n' +
+        TEST.replace(
+          "  expect(",
+          '  for (const file of [`${process.env["PWD"]}/notes.txt`, `${process.env["npm_config_local_prefix"]}/notes.txt`, process.env["DATA"] ?? ""]) {\n' +
+            '    expect(fs.readFileSync(file, "utf8")).toStartWith("mine");\n    fs.appendFileSync(file, "test\\n");\n  }\n' +
+            '  fs.mkdirSync(process.env["NEW"] ?? "", { recursive: true });\n  expect(fs.existsSync("made/here")).toBe(true);\n' +
+            '  expect(fs.readFileSync(process.env["FOLDER"] + "data.txt", "utf8")).toStartWith("mine\\ntest");\n' +
+            `  expect(process.env["OUTSIDE"]).toBe(${JSON.stringify(outside)});\n  expect(`,
+        ),
+    );
+    const run = plant([TRIPLED], [root], {
+      cwd: root,
+      env: {
+        PWD: root,
+        npm_config_local_prefix: root,
+        DATA: data,
+        NEW: path.join(link, "made/here"),
+        FOLDER: path.join(root, "code/"),
+        OUTSIDE: outside,
+      },
+    });
+    expect([run.status, run.lines], run.error).toEqual(caught);
+    expect(fs.existsSync(path.join(root, "made"))).toBe(false);
+    for (const file of [notes, data]) {
+      expect(fs.readFileSync(file, "utf8")).toBe("mine\n");
+    }
+  });
+
+  unix(
+    "a stopped run ends its test and leaves no copies behind",
+    async () => {
+      const tmp = path.join(base, "tmp");
+      const started = path.join(base, "started");
+      fs.mkdirSync(tmp);
+      fs.writeFileSync(path.join(root, "code/value.test.ts"), hanging(started));
+      for (const [signal, status] of [
+        ["SIGINT", 130],
+        ["SIGHUP", 129],
+        ["SIGTERM", 143],
+      ] as const) {
+        const tool = Bun.spawn(toolOn([TRIPLED]), {
+          env: { ...process.env, TMPDIR: tmp },
+          stdout: "ignore",
+          stderr: "ignore",
+        });
+        const pids = await startedPids(started);
+        expect(fs.readdirSync(tmp).length).toBeGreaterThan(0);
+        tool.kill(signal);
+        expect(await tool.exited).toBe(status);
+        expect(fs.readdirSync(tmp)).toEqual([]);
+        for (const pid of pids) {
+          expect(await ended(pid)).toBe(true);
+        }
+      }
+    },
+    30000,
+  );
+
+  unix(
+    "two quick presses of Ctrl-C in a terminal delete the copies and print no result",
+    async () => {
+      const tmp = path.join(base, "tmp");
+      const started = path.join(base, "started");
+      fs.mkdirSync(tmp);
+      fs.writeFileSync(path.join(root, "code/value.test.ts"), hanging(started));
+      // Enough files that the second press comes while the tool deletes them.
+      fs.mkdirSync(path.join(root, "code/many"));
+      for (let index = 0; index < 3000; index += 1) {
+        fs.writeFileSync(path.join(root, "code/many", `${String(index)}`), "");
+      }
+      let shown = "";
+      const tool = Bun.spawn(toolOn([TRIPLED]), {
+        env: { ...process.env, TMPDIR: tmp },
+        terminal: {
+          data: (_terminal, data) => {
+            shown += new TextDecoder().decode(data);
+          },
+        },
+      });
+      await startedPids(started);
+      tool.terminal?.write("\x03");
+      await Bun.sleep(40);
+      tool.terminal?.write("\x03");
+      expect(await tool.exited).toBe(130);
+      expect(fs.readdirSync(tmp)).toEqual([]);
+      expect(shown).not.toMatch(/CRASHED|the unchanged copy fails/);
+    },
+    30000,
+  );
+
+  unix("a read-only folder that a test leaves behind is deleted", () => {
+    const tmp = path.join(base, "tmp");
+    fs.mkdirSync(tmp);
+    fs.writeFileSync(
+      path.join(root, "code/value.test.ts"),
+      TEST.replace(
+        "  expect(",
+        '  const fs = require("node:fs");\n  fs.mkdirSync("locked/inner", { recursive: true });\n' +
+          '  fs.chmodSync("locked/inner", 0);\n  fs.chmodSync("locked", 0o500);\n  expect(',
+      ),
+    );
+    const run = plant([TRIPLED], [], { env: { TMPDIR: tmp } });
+    expect([run.status, run.lines], run.error).toEqual(caught);
+    expect(fs.readdirSync(tmp)).toEqual([]);
+  });
+
+  unix(
+    "a copy that can't be deleted is named and the result still counts",
+    () => {
+      const tmp = path.join(base, "tmp");
+      fs.mkdirSync(tmp);
+      const locks = [
+        "locks the temporary folder",
+        "n * 2;\n",
+        `n * 2;\nrequire("node:fs").chmodSync(${JSON.stringify(tmp)}, 0o500);\n`,
+      ];
+      const run = plant([locks], [], { env: { TMPDIR: tmp } });
+      fs.chmodSync(tmp, 0o700);
+      expect([run.status, run.lines], run.error).toEqual([
+        1,
+        ["MISSED locks the temporary folder", "0 of 1 plants caught"],
+      ]);
+      const left = fs.readdirSync(tmp);
+      expect(left).toHaveLength(2);
+      for (const folder of left) {
+        expect(run.error).toContain(
+          `The tool couldn't delete ${path.join(tmp, folder)}: `,
+        );
+      }
+    },
+  );
+});
+
+describe("what a failed test leaves behind", () => {
+  const RELABELS = ["relabels", "n=${n}", "N=${n}"];
+
+  unix(
+    "a process that a failed test left is ended before the next plant",
+    async () => {
+      const started = path.join(base, "started");
+      const socket = path.join(base, "socket");
+      fs.writeFileSync(
+        path.join(root, "code/server.ts"),
+        'import { double } from "./value.ts";\n' +
+          `require("node:fs").appendFileSync(${JSON.stringify(started)}, process.pid + " ");\n` +
+          `require("node:fs").rmSync(${JSON.stringify(socket)}, { force: true });\n` +
+          `Bun.serve({ unix: ${JSON.stringify(socket)}, fetch: () => new Response(String(double(3))) });\n`,
+      );
+      // Like a server on a fixed port, a server that still answers is used and the new one ends.
+      fs.writeFileSync(
+        path.join(root, "code/value.test.ts"),
+        'import { expect, test } from "bun:test";\n' +
+          `const ask = () => fetch("http://localhost/", { unix: ${JSON.stringify(socket)} }).then((answer) => answer.text()).catch(() => "");\n` +
+          'test("serves the double", async () => {\n' +
+          '  let answer = await ask();\n  let server;\n  if (answer === "") {\n' +
+          '    server = Bun.spawn([process.execPath, "code/server.ts"], { stdout: "ignore", stderr: "ignore" });\n  }\n' +
+          '  while (answer === "") {\n    await Bun.sleep(20);\n    answer = await ask();\n  }\n' +
+          '  expect(answer).toBe("6");\n  server?.kill();\n  await server?.exited;\n}, 20000);\n',
+      );
+      const run = plant([TRIPLED, RELABELS], [root], { cwd: root });
+      expect([run.status, run.lines], run.error).toEqual([
+        1,
+        [
+          "CAUGHT triples: serves the double failed",
+          "MISSED relabels",
+          "1 of 2 plants caught",
+        ],
+      ]);
+      const pids = fs.readFileSync(started, "utf8").trim().split(" ");
+      expect(pids.length).toBeGreaterThan(2);
+      for (const pid of pids) {
+        expect(await ended(Number(pid))).toBe(true);
+      }
+    },
+    30000,
+  );
+
+  test("no score is given when the unchanged copy fails after the last plant", () => {
+    const rows = path.join(base, "rows");
+    fs.writeFileSync(
+      path.join(root, "code/value.test.ts"),
+      TEST.replace(
+        "  expect(double(3)).toBe(6);",
+        `  const fs = require("node:fs");\n  const rows = ${JSON.stringify(rows)};\n` +
+          '  fs.appendFileSync(rows, double(3) + ",");\n  expect(fs.readFileSync(rows, "utf8")).toBe("6,");\n  fs.rmSync(rows);',
+      ),
+    );
+    const run = plant([TRIPLED, RELABELS]);
+    expect([run.status, run.lines], run.error).toEqual([
+      2,
+      ["CAUGHT triples: doubles failed", "CAUGHT relabels: doubles failed"],
+    ]);
+    expect(run.error).toMatch(
+      /^the unchanged copy passed before the first plant and fails after the last, .*\. The last run exited 1 and ended with:$/m,
+    );
+  });
+});
+
+describe("plant with scripts and Effect code", () => {
+  test("the example in the README misses the mistake it describes", () => {
+    const example = path.join(base, "example");
+    for (const [from, to] of [
+      ["examples/price/price.ts", "src/price.ts"],
+      ["examples/price/price.test.ts", "src/price.test.ts"],
+      ["examples/price/plants.json", "plants.json"],
+      ["node_modules/effect/package.json", "node_modules/effect/package.json"],
+      ["node_modules/effect/dist", "node_modules/effect/dist"],
+    ] as const) {
+      fs.cpSync(path.join(REPO, from), path.join(example, to), {
+        recursive: true,
+      });
+    }
+    const done = Bun.spawnSync(
+      [
+        process.execPath,
+        "--no-env-file",
+        SCRIPT,
+        "src/price.ts",
+        "src/price.test.ts",
+        "plants.json",
+        ".",
+      ],
+      { cwd: example, stdout: "pipe", stderr: "pipe" },
+    );
+    expect([done.exitCode, splitLines(done.stdout.toString())]).toEqual([
+      1,
+      [
+        "CAUGHT never tries again: tries again after a failed request failed",
+        "CAUGHT never gives up: gives up on a slow request failed",
+        "MISSED leaves a slow request running",
+        "2 of 3 plants caught",
+      ],
+    ]);
+  }, 60000);
+
+  test("a script run without its arguments fails before any plant, and a root may be called fresh", () => {
+    fs.writeFileSync(path.join(root, "code/checks.ts"), CHECKS);
+    const bare = plant([TRIPLED], [], { test: "checks.ts" });
+    expect([bare.status, bare.lines]).toEqual([2, []]);
+    expect(bare.error).toContain("the unchanged copy fails");
+    const renamed = path.join(base, "fresh");
+    fs.renameSync(root, renamed);
+    root = renamed;
+    const fresh = plant([TRIPLED], [root, "--", "{fresh}", "--strict"], {
+      test: "checks.ts",
+    });
+    expect([fresh.status, fresh.lines]).toEqual([
+      0,
+      ["CAUGHT triples: doubles a number failed", "1 of 1 plants caught"],
+    ]);
+  });
+
+  test("a script of its own making gets the arguments after two dashes and a fresh folder", () => {
+    fs.writeFileSync(path.join(root, "code/checks.ts"), CHECKS);
+    const run = plant(
+      [TRIPLED, ["relabels", "`n=${n}`", "`N=${n}`"]],
+      ["--", "{fresh}", "--strict"],
+      {
+        source: "value.ts",
+        test: "checks.ts",
+      },
+    );
+    expect([run.status, run.lines], run.error).toEqual([
+      0,
+      [
+        "CAUGHT triples: doubles a number failed",
+        "CAUGHT relabels: labels failed",
+        "2 of 2 plants caught",
+      ],
+    ]);
+  });
+
+  test("a plant that breaks the import crashes the checker and is not caught", () => {
+    fs.writeFileSync(path.join(root, "code/checks.ts"), CHECKS);
+    const run = plant(
+      [["breaks the export", "export const double", "const double"], TRIPLED],
+      ["--", "{fresh}", "--strict"],
+      {
+        source: "value.ts",
+        test: "checks.ts",
+      },
+    );
+    expect([run.status, run.lines.slice(1)], run.error).toEqual([
+      1,
+      ["CAUGHT triples: doubles a number failed", "1 of 2 plants caught"],
+    ]);
+    expect(run.lines[0]).toMatch(
+      /^CRASHED breaks the export: no test failed, the run ended with: /,
+    );
+  });
+
+  test("a plants file that is missing, malformed or empty stops with the reason", () => {
+    for (const plants of [
+      [],
+      [["two", "parts"]],
+      [["label", "old", 3]],
+      { label: ["old", "new"] },
+    ]) {
+      const run = plant(plants);
+      expect([run.status, run.lines]).toEqual([2, []]);
+      expect(run.error).toContain(
+        "must hold a list of at least one [label, old, new]",
+      );
+    }
+    for (const text of [null, '[["label", "old"']) {
+      const run = plant(text);
+      expect([run.status, run.lines]).toEqual([2, []]);
+      expect(run.error).toContain("plants.json: ");
+    }
+  });
+
+  test("the wrong number of arguments prints the usage and exits 2", () => {
+    for (const script of [SCRIPT, BUNDLE]) {
+      const done = Bun.spawnSync([
+        process.execPath,
+        "--no-env-file",
+        script,
+        "--help",
+      ]);
+      expect(done.exitCode).toBe(2);
+      expect(done.stderr.toString()).toContain("Usage: planted-errors");
+    }
+  });
+
+  test("a source that is not UTF-8 or a root that cannot be copied stops with the reason", () => {
+    if (process.platform !== "win32") {
+      Bun.spawnSync(["mkfifo", path.join(root, "code/pipe")]);
+      const piped = plant([TRIPLED], [], {
+        source: "value.ts",
+        test: "value.test.ts",
+      });
+      expect([piped.status, piped.lines]).toEqual([2, []]);
+      expect(piped.error).toMatch(
+        /^no copy of .*code could run with .*value\.ts: .*pipe/m,
+      );
+      fs.rmSync(path.join(root, "code/pipe"));
+    }
+    fs.writeFileSync(
+      path.join(root, "code/value.ts"),
+      Buffer.concat([
+        Buffer.from("// caf\xe9\n", "latin1"),
+        Buffer.from(SOURCE),
+      ]),
+    );
+    const run = plant([TRIPLED], [], {
+      source: "value.ts",
+      test: "value.test.ts",
+    });
+    expect([run.status, run.lines]).toEqual([2, []]);
+    expect(run.error).toMatch(
+      /^no copy of .* could run with .*value\.ts is not UTF-8 text$/m,
+    );
+  });
+
+  unix(
+    "the test runs at a priority ten steps lower than the script's caller",
+    () => {
+      const expected = os.getPriority() + 10;
+      if (expected > 19) {
+        return;
+      }
+      fs.writeFileSync(
+        path.join(root, "code/priority.ts"),
+        'import * as os from "node:os";\nprocess.exit(os.getPriority() === Number(process.argv[2]) ? 0 : 1);\n',
+      );
+      const run = plant([["absent", "n * 4", "x"]], ["--", String(expected)], {
+        source: "value.ts",
+        test: "priority.ts",
+      });
+      expect([run.status, run.lines], run.error).toEqual([
+        1,
+        [
+          "NOT APPLIED absent: the text to replace occurs 0 times",
+          "0 of 1 plants caught",
+        ],
+      ]);
+    },
+  );
+
+  test("a load above the CPU count warns once at start and the run goes on", async () => {
+    const busy = await plantWith([TRIPLED], {
+      loadAverage: () => Option.some(23.5),
+      cpuCount: () => Option.some(22),
+    });
+    expect([busy.status, busy.lines.slice(2)]).toEqual([
+      0,
+      ["CAUGHT triples: doubles failed", "1 of 1 plants caught"],
+    ]);
+    expect(busy.lines[0]).toContain("The 1-minute load is 23.5 on 22 CPUs");
+    expect(busy.lines[0]).toContain("another machine");
+    expect(busy.lines[1]).toMatch(/^The unchanged copy took /);
+    for (const machine of [
+      { loadAverage: () => Option.some(22), cpuCount: () => Option.some(22) },
+      { loadAverage: () => Option.none<number>() },
+      {
+        loadAverage: () => Option.some(99),
+        cpuCount: () => Option.none<number>(),
+      },
+    ]) {
+      const quiet = await plantWith([TRIPLED], machine);
+      expect([quiet.status, quiet.lines.slice(1)]).toEqual([
+        0,
+        ["CAUGHT triples: doubles failed", "1 of 1 plants caught"],
+      ]);
+      expect(quiet.lines[0]).toMatch(/^The unchanged copy took /);
+    }
+  });
+
+  test("a plant whose test runs past the limit is not caught and the next plant still runs", async () => {
+    const started = path.join(base, "started");
+    const hangs = ["hangs", "n * 2;\n", `n * 2;\n${hang(started)}`];
+    const run = await plantWith([hangs, TRIPLED], { limitSeconds: 3 });
+    for (const pid of await startedPids(started)) {
+      expect(await ended(pid)).toBe(true);
+    }
+    expect([run.status, run.lines.slice(1)]).toEqual([
+      1,
+      [
+        "TIMED OUT hangs: the test ran past 3 s, so it doesn't count as caught",
+        "CAUGHT triples: doubles failed",
+        "1 of 2 plants caught",
+      ],
+    ]);
+  }, 30000);
+
+  test("before the first plant the unchanged run's wall and CPU time are scaled to every plant", async () => {
+    const slow = TEST.replace(
+      "expect(double(3)).toBe(6);",
+      "await Bun.sleep(500);\n  const began = process.cpuUsage();\n" +
+        "  while ((process.cpuUsage(began).user + process.cpuUsage(began).system) / 1e6 < 0.2) {}\n  expect(double(3)).toBe(6);",
+    ).replace('test("doubles", () =>', 'test("doubles", async () =>');
+    fs.writeFileSync(path.join(root, "code/value.test.ts"), slow);
+    const run = await plantWith(
+      [TRIPLED, ["relabels", "n=${n}", "N=${n}"], ["absent", "n * 4", "x"]],
+      {},
+    );
+    expect([
+      run.status,
+      run.lines.slice(1).map((line) => line.split(":")[0]),
+    ]).toEqual([
+      1,
+      [
+        "CAUGHT triples",
+        "MISSED relabels",
+        "NOT APPLIED absent",
+        "1 of 3 plants caught",
+      ],
+    ]);
+    const match =
+      /^The unchanged copy took (\d+\.\d) s, so (\d+) plants should take about (\d+\.\d) s \(1 more will not apply\)\. It used (\d+\.\d) CPU seconds, so they should use about (\d+\.\d)\.$/.exec(
+        run.lines[0] ?? "",
+      );
+    expect(match).not.toBeNull();
+    const [wall, plants, allWall, cpu, allCpu] = (match ?? [])
+      .slice(1)
+      .map(Number);
+    expect(plants).toBe(2);
+    expect(wall).toBeGreaterThanOrEqual(0.7);
+    expect(cpu).toBeGreaterThanOrEqual(0.2);
+    expect(cpu).toBeLessThan(wall ?? 0);
+    expect(Math.abs((allWall ?? 0) - 2 * (wall ?? 0))).toBeLessThan(0.05);
+    expect(Math.abs((allCpu ?? 0) - 2 * (cpu ?? 0))).toBeLessThan(0.05);
+  });
+});
+
+describe("multi-file isolation and copy-on-write snapshots", () => {
+  const ts = { source: "value.ts", test: "value.test.ts" };
+
+  test("plants across two files in isolated copies without modifying either source", () => {
+    const extraSource = "export const triple = (n: number) => n * 3;\n";
+    const multiTest =
+      'import { expect, test } from "bun:test";\n' +
+      'import { double } from "./value.ts";\n' +
+      'import { triple } from "./extra.ts";\n' +
+      'test("doubles", () => { expect(double(3)).toBe(6); });\n' +
+      'test("triples", () => { expect(triple(3)).toBe(9); });\n';
+    fs.writeFileSync(path.join(root, "code/extra.ts"), extraSource);
+    fs.writeFileSync(path.join(root, "code/value.test.ts"), multiTest);
+
+    const run = plant(
+      [TRIPLED, ["quadruples", "n * 3", "n * 4", "code/extra.ts"]],
+      [root],
+      ts,
+    );
+    expect([run.status, run.lines], run.error).toEqual([
+      0,
+      [
+        "CAUGHT triples: doubles failed",
+        "CAUGHT quadruples: triples failed",
+        "2 of 2 plants caught",
+      ],
+    ]);
+    expect(fs.readFileSync(path.join(root, "code/value.ts"), "utf8")).toBe(
+      SOURCE,
+    );
+    expect(fs.readFileSync(path.join(root, "code/extra.ts"), "utf8")).toBe(
+      extraSource,
+    );
+  });
+
+  test("rejects root-escaping, absolute, empty, and missing per-fault file paths", () => {
+    const outside = path.join(base, "outside.ts");
+    fs.writeFileSync(outside, "export const x = 1;\n");
+    for (const badPath of [
+      "../outside.ts",
+      outside,
+      "",
+      "code/does-not-exist.ts",
+    ]) {
+      const run = plant([["bad", "1", "2", badPath]], [root], ts);
+      expect([run.status, run.lines]).toEqual([2, []]);
+      expect(fs.readFileSync(outside, "utf8")).toBe("export const x = 1;\n");
+    }
+  });
+
+  unix(
+    "rejects escaping symlinks (relative and absolute) while allowing internal symlinks",
+    () => {
+      const outside = path.join(base, "secret.ts");
+      fs.writeFileSync(outside, "export const secret = 1;\n");
+
+      const relEscape = path.join(root, "code/rel-escape.ts");
+      fs.symlinkSync("../../secret.ts", relEscape);
+      const relRun = plant([TRIPLED], [root], ts);
+      expect([relRun.status, relRun.lines]).toEqual([2, []]);
+      expect(relRun.error).toContain("escaping symlink");
+      expect(fs.readFileSync(outside, "utf8")).toBe(
+        "export const secret = 1;\n",
+      );
+      fs.rmSync(relEscape);
+
+      const absEscape = path.join(root, "code/abs-escape.ts");
+      fs.symlinkSync(path.join(root, "code/value.ts"), absEscape);
+      const absRun = plant([TRIPLED], [root], ts);
+      expect([absRun.status, absRun.lines]).toEqual([2, []]);
+      expect(absRun.error).toContain("escaping symlink");
+      fs.rmSync(absEscape);
+
+      const internalLink = path.join(root, "code/alias.ts");
+      fs.symlinkSync("./value.ts", internalLink);
+      const okRun = plant(
+        [["via-link", "n * 2", "n * 3", "code/alias.ts"]],
+        [root],
+        ts,
+      );
+      expect([okRun.status, okRun.lines], okRun.error).toEqual([
+        0,
+        ["CAUGHT via-link: doubles failed", "1 of 1 plants caught"],
+      ]);
+      expect(fs.readFileSync(path.join(root, "code/value.ts"), "utf8")).toBe(
+        SOURCE,
+      );
+    },
+  );
+
+  test("dependency write in one run neither changes source nor leaks into the next copy", () => {
+    const depDir = path.join(root, "node_modules/dep");
+    fs.mkdirSync(depDir, { recursive: true });
+    const depFile = path.join(depDir, "state.txt");
+    fs.writeFileSync(depFile, "clean\n");
+    const extraSource = "export const triple = (n: number) => n * 3;\n";
+    fs.writeFileSync(path.join(root, "code/extra.ts"), extraSource);
+
+    const depMutatingTest =
+      'import { expect, test } from "bun:test";\n' +
+      'import * as fs from "node:fs";\n' +
+      'import * as path from "node:path";\n' +
+      'import { double } from "./value.ts";\n' +
+      'import { triple } from "./extra.ts";\n' +
+      'const statePath = path.join(import.meta.dir, "../node_modules/dep/state.txt");\n' +
+      'test("dep starts clean and write is isolated", () => {\n' +
+      '  expect(fs.readFileSync(statePath, "utf8")).toBe("clean\\n");\n' +
+      '  fs.writeFileSync(statePath, "mutated\\n");\n' +
+      "  expect(double(3)).toBe(6);\n" +
+      "  expect(triple(3)).toBe(9);\n" +
+      "});\n";
+    fs.writeFileSync(path.join(root, "code/value.test.ts"), depMutatingTest);
+
+    const run = plant(
+      [TRIPLED, ["quadruples", "n * 3", "n * 4", "code/extra.ts"]],
+      [root],
+      ts,
+    );
+    expect([run.status, run.lines], run.error).toEqual([
+      0,
+      [
+        "CAUGHT triples: dep starts clean and write is isolated failed",
+        "CAUGHT quadruples: dep starts clean and write is isolated failed",
+        "2 of 2 plants caught",
+      ],
+    ]);
+    expect(fs.readFileSync(depFile, "utf8")).toBe("clean\n");
+    expect(fs.readFileSync(path.join(root, "code/value.ts"), "utf8")).toBe(
+      SOURCE,
+    );
+    expect(fs.readFileSync(path.join(root, "code/extra.ts"), "utf8")).toBe(
+      extraSource,
+    );
+  });
+
+  test("failed runs leave no scratch folders behind and keep sources intact", () => {
+    const isolatedTmp = path.join(base, "isolated-tmp");
+    fs.mkdirSync(isolatedTmp, { recursive: true });
+    const tmpEnv = {
+      TMPDIR: isolatedTmp,
+      TEMP: isolatedTmp,
+      TMP: isolatedTmp,
+    };
+
+    const missedRun = plant([["relabels", "n=${n}", "N=${n}"]], [root], {
+      ...ts,
+      env: tmpEnv,
+    });
+    expect(missedRun.status).toBe(1);
+    expect(fs.readdirSync(isolatedTmp)).toEqual([]);
+
+    fs.writeFileSync(
+      path.join(root, "code/value.ts"),
+      SOURCE.replace("n * 2", "n * 5"),
+    );
+    const failedBaseline = plant([TRIPLED], [root], { ...ts, env: tmpEnv });
+    expect(failedBaseline.status).toBe(2);
+    expect(fs.readdirSync(isolatedTmp)).toEqual([]);
+    expect(fs.readFileSync(path.join(root, "code/value.ts"), "utf8")).toBe(
+      SOURCE.replace("n * 2", "n * 5"),
+    );
+  });
+
+  test("cloneSnapshot produces independent copies for both CoW and full-copy fallback", () => {
+    const snap = path.join(base, "snap");
+    fs.mkdirSync(path.join(snap, "sub"), { recursive: true });
+    fs.writeFileSync(path.join(snap, "sub/dep.txt"), "original\n");
+
+    for (const initialSupported of [true, false]) {
+      const cowState = { supported: initialSupported };
+      const dest = path.join(base, `clone-${String(initialSupported)}`);
+      const mode = cloneSnapshot(snap, dest, cowState);
+      expect(["cow", "copy"]).toContain(mode);
+      if (!initialSupported) {
+        expect(mode).toBe("copy");
+      }
+      fs.writeFileSync(path.join(dest, "sub/dep.txt"), "changed\n");
+      expect(fs.readFileSync(path.join(snap, "sub/dep.txt"), "utf8")).toBe(
+        "original\n",
+      );
+    }
+  });
+
+  unix(
+    "cloneSnapshot fallback and plant accept internal relative symlinks when TMPDIR traverses a symlink",
+    () => {
+      const realTmp = path.join(base, "real-tmp");
+      const linkTmp = path.join(base, "link-tmp");
+      fs.mkdirSync(realTmp, { recursive: true });
+      fs.symlinkSync(realTmp, linkTmp);
+
+      const snap = path.join(realTmp, "snap-sym");
+      fs.mkdirSync(path.join(snap, "code"), { recursive: true });
+      fs.writeFileSync(
+        path.join(snap, "code/value.ts"),
+        "export const v = 1;\n",
+      );
+      fs.symlinkSync("./value.ts", path.join(snap, "code/alias.ts"));
+
+      const viaSymlinkSnap = path.join(linkTmp, "snap-sym");
+      const dest = path.join(base, "dest-sym");
+      const mode = cloneSnapshot(viaSymlinkSnap, dest, { supported: false });
+      expect(mode).toBe("copy");
+      expect(
+        fs.lstatSync(path.join(dest, "code/alias.ts")).isSymbolicLink(),
+      ).toBe(true);
+      expect(fs.readlinkSync(path.join(dest, "code/alias.ts"))).toBe(
+        "./value.ts",
+      );
+
+      fs.mkdirSync(
+        path.join(root, "node_modules/.bun/dep@1.0.0/node_modules/dep"),
+        {
+          recursive: true,
+        },
+      );
+      fs.writeFileSync(
+        path.join(
+          root,
+          "node_modules/.bun/dep@1.0.0/node_modules/dep/index.js",
+        ),
+        "module.exports = 1;\n",
+      );
+      fs.symlinkSync(
+        ".bun/dep@1.0.0/node_modules/dep",
+        path.join(root, "node_modules/dep"),
+      );
+      const symlinkTmpEnv = {
+        TMPDIR: linkTmp,
+        TEMP: linkTmp,
+        TMP: linkTmp,
+      };
+      const r = plant([TRIPLED], [root], { ...ts, env: symlinkTmpEnv });
+      expect(r.status, r.error).toBe(0);
+      expect(r.lines.join("\n")).toContain("1 of 1 plants caught");
+    },
+  );
+});

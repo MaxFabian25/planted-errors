@@ -1,0 +1,9 @@
+{
+  "$schema": "./node_modules/@effect/tsgo/schema.json",
+  "extends": "effect-config/tsconfig/base.json",
+  "compilerOptions": {
+    "types": ["bun"],
+    "allowImportingTsExtensions": true
+  },
+  "include": ["src", "tests"]
+}

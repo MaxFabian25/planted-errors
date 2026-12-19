@@ -1,0 +1,9 @@
+[
+  ["never tries again", "times: 2", "times: 0"],
+  ["never gives up", "1 second", "1 hour"],
+  [
+    "leaves a slow request running",
+    "request(signal)",
+    "request(new AbortController().signal)"
+  ]
+]
