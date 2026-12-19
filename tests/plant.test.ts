@@ -1,15 +1,8 @@
-import {
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  setDefaultTimeout,
-  test,
-} from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "vite-plus/test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Effect, Layer, Option } from "effect";
+import { Effect, Layer, Option, Schema } from "effect";
 import { groupMemory } from "../src/memory.ts";
 import { recordingStdio, splitLines } from "../src/stdio.ts";
 import {
@@ -20,13 +13,10 @@ import {
   main,
 } from "../src/plant.ts";
 
-const REPO = path.resolve(import.meta.dir, "..");
+const REPO = path.resolve(import.meta.dirname, "..");
 const SCRIPT = path.join(REPO, "src/plant.ts");
 const BUNDLE = path.join(REPO, "dist/planted-errors.js");
 const unix = process.platform === "win32" ? test.skip : test;
-
-// Most tests start several runs of Bun, which can take longer than its default of 5 seconds on a busy machine.
-setDefaultTimeout(60_000);
 
 const SOURCE =
   "export const double = (n: number) => n * 2;\nexport const label = (n: number) => `n=${n}`;\n";
@@ -73,12 +63,13 @@ const writePlants = (plants: unknown) => {
 };
 
 // The caller's environment with these variables added. A caller that adds any lacks NO_COLOR, as a session that
-// forces colour does.
+// forces colour does. The variable that the vp of this suite sets goes, so that a test sees only what its own run sets.
 const callerEnvironment = (added?: Record<string, string>) => {
   const environment: Record<string, string | undefined> = {
     ...process.env,
     ...added,
   };
+  delete environment["NODE_PACKAGE_MANAGER"];
   if (added !== undefined) {
     delete environment["NO_COLOR"];
   }
@@ -130,6 +121,7 @@ const plantWith = async (
     test?: string;
     source?: string;
     flags?: ReadonlyArray<string>;
+    root?: string;
   } = {},
 ) => {
   const file = writePlants(plants);
@@ -153,6 +145,7 @@ const plantWith = async (
       path.join(root, "code", options.source ?? "value.ts"),
       path.join(root, "code", options.test ?? "value.test.ts"),
       file,
+      ...(options.root === undefined ? [] : [options.root]),
     ]).pipe(Effect.provide(Layer.merge(layer, stdio.layer))),
   );
   return { status, lines: splitLines(stdio.text()) };
@@ -245,7 +238,7 @@ describe("baseline coverage", () => {
     const exits = ["exits", "n * 2;\n", "n * 2;\nprocess.exit(0);\n"];
     const planted = plant([exits]);
     expect([planted.status, planted.lines.length]).toEqual([1, 2]);
-    expect(planted.lines[0]).toStartWith("CRASHED exits: bun test ended early");
+    expect(planted.lines[0]).toMatch(/^CRASHED exits: bun test ended early/u);
     fs.writeFileSync(
       path.join(root, "code/value.ts"),
       `${SOURCE}process.exit(0);\n`,
@@ -317,8 +310,8 @@ describe("baseline coverage", () => {
       const caught = status === 1 && target === "value.ts";
       expect(result.error).toContain("Verified lint control");
       expect(result.status).toBe(caught ? 0 : 1);
-      expect(result.lines[0]).toStartWith(
-        caught ? "CAUGHT triples" : "CRASHED triples",
+      expect(result.lines[0]).toMatch(
+        caught ? /^CAUGHT triples/ : /^CRASHED triples/,
       );
       expect(result.lines[1]).toBe(
         caught ? "1 of 1 plants caught" : "0 of 1 plants caught",
@@ -475,7 +468,7 @@ describe("scoring and copies", () => {
             "1 of 2 plants caught",
           ],
         ]);
-        expect(run.lines[0]).toStartWith("CRASHED hook throws: no test failed");
+        expect(run.lines[0]).toMatch(/^CRASHED hook throws: no test failed/u);
       }
     }
   });
@@ -508,7 +501,7 @@ describe("scoring and copies", () => {
       ["CAUGHT triples: doubles failed", "1 of 5 plants caught"],
     ]);
     for (const line of run.lines.slice(0, 4)) {
-      expect(line).toStartWith("CRASHED ");
+      expect(line).toMatch(/^CRASHED /u);
     }
   });
 
@@ -1284,6 +1277,286 @@ test("answers", () => new Promise<void>((done) => { if (double(3) === 6) done();
     expect(cpu).toBeLessThan(wall ?? 0);
     expect(Math.abs((allWall ?? 0) - 3 * (wall ?? 0))).toBeLessThan(0.05);
     expect(Math.abs((allCpu ?? 0) - 3 * (cpu ?? 0))).toBeLessThan(0.05);
+  });
+});
+
+// Each of these tests copies Vitest's packages for several runs.
+describe("a test file for Vitest", { timeout: 180_000 }, () => {
+  const manifestOf = Schema.decodeSync(
+    Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json)),
+    { onExcessProperty: "error" },
+  );
+  // Large packages that a test run does without.
+  const UNUSED =
+    /^(?:@testing-library\/.*|fsevents|lightningcss|oxfmt|oxlint|tsrs|yuku)$/;
+
+  // Copies packages and all that they need from this repository into the project.
+  const install = (...names: ReadonlyArray<string>) => {
+    const wanted = new Set(names);
+    for (const name of wanted) {
+      const from = path.join(REPO, "node_modules", name);
+      if (UNUSED.test(name) || !fs.existsSync(from)) continue;
+      fs.cpSync(from, path.join(root, "node_modules", name), {
+        recursive: true,
+      });
+      const manifest = manifestOf(
+        fs.readFileSync(path.join(from, "package.json"), "utf8"),
+      );
+      for (const field of ["dependencies", "optionalDependencies"]) {
+        for (const needed of Object.keys(manifest[field] ?? {})) {
+          wanted.add(needed);
+        }
+      }
+    }
+    fs.writeFileSync(
+      path.join(root, "package.json"),
+      '{"name":"sample","type":"module"}\n',
+    );
+  };
+  const VITEST = ["vitest", "vite"];
+  const VITE_PLUS = ["vite-plus"];
+
+  const write = (file: string, text: string) => {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+  };
+  const testFrom = (module: string) => TEST.replace("bun:test", module);
+  const caught = [
+    0,
+    ["CAUGHT triples: doubles failed", "1 of 1 plants caught"],
+  ];
+
+  for (const [module, packages, manager] of [
+    ["vitest", VITEST, undefined],
+    ["vite-plus/test", VITE_PLUS, "vite-plus"],
+    ["@effect/vitest", VITE_PLUS, "vite-plus"],
+  ] as const) {
+    test(`a file that imports ${module} runs on Bun with ${packages[0] ?? ""}`, () => {
+      install(...packages);
+      if (module === "@effect/vitest") {
+        // A stand-in, because this repository doesn't install the package.
+        write(
+          "node_modules/@effect/vitest/package.json",
+          '{"name":"@effect/vitest","type":"module","exports":"./index.js"}',
+        );
+        write(
+          "node_modules/@effect/vitest/index.js",
+          'export * from "vitest";\n',
+        );
+      }
+      // vp sets NODE_PACKAGE_MANAGER.
+      write(
+        "code/value.test.ts",
+        `import { describe, expect, test } from "${module}";\nimport { double } from "./value.ts";\n` +
+          'describe("numbers", () => {\n' +
+          '  test("doubles\\n  a number", () => { expect(double(3)).toBe(6); });\n' +
+          '  test("runs on Bun", () => { expect(typeof Bun).toBe("object"); });\n' +
+          `  test("runs with the right program", () => { expect(process.env["NODE_PACKAGE_MANAGER"]).toBe(${String(JSON.stringify(manager))}); });\n` +
+          '  test.skip("is skipped", () => {});\n});\n',
+      );
+      // Vitest takes the path of TEST as a part of a path, so it runs this file too.
+      write(
+        "more/code/value.test.ts",
+        `import { expect, test } from "${module}";\nimport { double } from "../../code/value.ts";\n` +
+          'test("belongs to another file", () => { expect(double(3)).toBe(6); });\n',
+      );
+      const run = plant([TRIPLED, ["relabels", "n=${n}", "N=${n}"]], [root]);
+      expect([run.status, run.lines], run.error).toEqual([
+        1,
+        [
+          "CAUGHT triples: numbers > doubles a number failed",
+          "MISSED relabels",
+          "1 of 2 plants caught",
+        ],
+      ]);
+    });
+  }
+
+  test("a Vitest run that fails without a failed test is crashed, and the line says why", () => {
+    install(...VITEST);
+    write("code/value.ts", `${SOURCE}export const ready = () => true;\n`);
+    write(
+      "code/value.test.ts",
+      testFrom("vitest")
+        .replace("{ expect", "{ beforeAll, expect")
+        .replace("{ double }", "{ double, ready }") +
+        "beforeAll(() => { ready(); });\n",
+    );
+    const after = (code: string) => ["n * 2;\n", `n * 2;\n${code}\n`];
+    const run = plant(
+      [
+        ["does not load", ...after('throw new Error("broken");')],
+        ["is no code", "n * 2", "n * * 2"],
+        ["exits", ...after("process.exit(0);")],
+        [
+          "fails outside a test",
+          ...after(
+            'setTimeout(() => { throw new Error("late"); }, 0);\nawait new Promise((done) => setTimeout(done, 50));',
+          ),
+        ],
+        ["hook throws", "=> true", '=> { throw new Error("down"); }'],
+        // Ends Vitest itself, which started the process that runs the test.
+        [
+          "ends Vitest",
+          ...after(
+            'process.kill(process.ppid, "SIGKILL");\nawait new Promise(() => {});',
+          ),
+        ],
+      ],
+      [root],
+    );
+    const crashed = (label: string, end: string): unknown =>
+      expect.stringMatching(`^CRASHED ${label}: .*${end}`);
+    expect([run.status, run.lines], run.error).toEqual([
+      1,
+      [
+        crashed("does not load", "no test failed, .*: broken$"),
+        crashed("is no code", "no test failed, "),
+        crashed("exits", "no test failed, .*process\\.exit"),
+        crashed("fails outside a test", "no test failed, .*: late$"),
+        crashed("hook throws", "no test failed, .*: down$"),
+        crashed("ends Vitest", "Vitest ended early, "),
+        "0 of 6 plants caught",
+      ],
+    ]);
+  });
+
+  test("an unchanged copy in which no test runs stops the tool, and so does one that fails", () => {
+    install(...VITEST);
+    const file = testFrom("vitest");
+    for (const [text, args, reason] of [
+      [file.replaceAll("test(", "test.skip("), [], "No tests ran: "],
+      [file, ["-t", "absent"], "No tests ran: "],
+      [file, ["--exclude=**/*", "--passWithNoTests"], "No tests ran: "],
+      [file, ["--exclude=**/*"], "No test files found"],
+      ['import "vitest";\n', [], "No test suite found"],
+      [file.replace("toBe(6)", "toBe(7)"), [], "the unchanged copy fails"],
+    ] as const) {
+      write("code/value.test.ts", text);
+      const run = plant([TRIPLED], [root, "--", ...args]);
+      expect([run.status, run.lines], run.error).toEqual([2, []]);
+      expect(run.error).toContain(reason);
+    }
+  });
+
+  test("a file for Vitest needs it in ROOT, and one that also imports bun:test stays with bun test", () => {
+    write("code/value.test.ts", testFrom("vitest"));
+    const without = plant([TRIPLED], [root]);
+    expect([without.status, without.lines]).toEqual([2, []]);
+    expect(without.error).toContain("holds vite-plus or vitest");
+    write(
+      "code/value.test.ts",
+      `import { vi } from "vitest";\n${TEST}vi.fn();\n`,
+    );
+    const both = plant([TRIPLED], [root]);
+    expect([both.status, both.lines], both.error).toEqual(caught);
+    // Neither a type nor text is an import.
+    write(
+      "code/value.test.ts",
+      `import type { Mock } from "vitest";\n${TEST.replace('import { expect, test } from "bun:test";\n', "")}// import "vitest";\nexport type Mocked = Mock;\n`,
+    );
+    const typed = plant([TRIPLED], [root]);
+    expect([typed.status, typed.lines], typed.error).toEqual(caught);
+  });
+
+  test("the arguments after two dashes reach Vitest, also another report", () => {
+    install(...VITEST);
+    const written = path.join(base, "written.xml");
+    write(
+      "code/value.test.ts",
+      `${testFrom("vitest")}test("is left out", () => { expect(double(3)).toBe(6); });\n`,
+    );
+    const run = plant(
+      [TRIPLED],
+      [
+        root,
+        "--",
+        "-t",
+        "doubles",
+        "--reporter=junit",
+        `--outputFile=${written}`,
+      ],
+    );
+    expect([run.status, run.lines], run.error).toEqual(caught);
+    expect(fs.readFileSync(written, "utf8")).toContain("<testsuites");
+  });
+
+  test("the caches that Vitest left in the original hide no plant and stay as they were", () => {
+    install(...VITEST);
+    write("code/value.test.ts", testFrom("vitest"));
+    const own = Bun.spawnSync(
+      [
+        process.execPath,
+        "--bun",
+        "node_modules/vitest/vitest.mjs",
+        "run",
+        "code/value.test.ts",
+      ],
+      { cwd: root, stdout: "ignore", stderr: "pipe" },
+    );
+    expect(own.exitCode, own.stderr.toString()).toBe(0);
+    const caches = () =>
+      [".vite", ".vitest-cache"].flatMap((name) => {
+        const folder = path.join(root, "node_modules", name);
+        return fs
+          .readdirSync(folder, { recursive: true, encoding: "utf8" })
+          .sort()
+          .map((file) => {
+            const found = path.join(folder, file);
+            return `${found} ${String(fs.statSync(found).mtimeMs)} ${fs.statSync(found).isFile() ? fs.readFileSync(found, "utf8") : ""}`;
+          });
+      });
+    const before = caches();
+    expect(before.length).toBeGreaterThan(2);
+    const run = plant([TRIPLED], [root]);
+    expect([run.status, run.lines], run.error).toEqual(caught);
+    expect(caches()).toEqual(before);
+  });
+
+  unix(
+    "a stopped run is caught by a test that failed before, and Vitest's processes end",
+    async () => {
+      install(...VITEST);
+      const started = path.join(base, "started");
+      write(
+        "code/value.test.ts",
+        `${testFrom("vitest")}test("answers", async () => {\n  if (double(3) === 6) return;\n  ${hang(started)}}, 120_000);\n`,
+      );
+      const run = await plantWith([TRIPLED], { limitSeconds: 10 }, { root });
+      expect([run.status, run.lines.slice(1)]).toEqual([
+        0,
+        [
+          "CAUGHT triples: doubles failed, and the run was stopped because it took more than 10 s",
+          "1 of 1 plants caught",
+        ],
+      ]);
+      for (const pid of await startedPids(started)) {
+        expect(await ended(pid)).toBe(true);
+      }
+    },
+  );
+
+  test("Oxlint reads .oxlintrc.json in a test that vp runs and in a tool that vp started", () => {
+    install(...VITE_PLUS);
+    write(".oxlintrc.json", '{ "rules": { "no-console": "error" } }\n');
+    for (const module of ["vite-plus/test", "bun:test"]) {
+      write(
+        "code/value.test.ts",
+        `import { expect, test } from "${module}";\n` +
+          'test("lints", () => {\n' +
+          `  const done = Bun.spawnSync([process.execPath, ${JSON.stringify(path.join(REPO, "node_modules/oxlint/bin/oxlint"))}, "code/value.ts"]);\n` +
+          "  expect(done.exitCode, done.stdout.toString()).toBe(0);\n}, 30_000);\n",
+      );
+      const run = plant(
+        [["prints", "n * 2;\n", "n * 2;\nconsole.log(1);\n"]],
+        [root],
+        { env: { VP_VERSION: "1.0.0" } },
+      );
+      expect([run.status, run.lines], run.error).toEqual([
+        0,
+        ["CAUGHT prints: lints failed", "1 of 1 plants caught"],
+      ]);
+    }
   });
 });
 
