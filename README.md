@@ -87,14 +87,14 @@ Run `planted-errors` without arguments to print the full reference.
 
 ### Results
 
-| Result          | Meaning                                                                                                       | Counts as caught |
-| --------------- | ------------------------------------------------------------------------------------------------------------- | ---------------- |
-| `CAUGHT`        | A test failed. The line names up to three of the tests that failed.                                           | yes              |
-| `MISSED`        | The run passed, so no test noticed the mistake.                                                               | no               |
-| `CRASHED`       | The run broke or ended early, for example because of an import, a `beforeAll` hook or `process.exit`.         | no               |
-| `TIMED OUT`     | The run took 20 times as long as the unchanged copy. The limit is at least 30 seconds and at most 30 minutes. | no               |
-| `OUT OF MEMORY` | The run held four times as much memory as the unchanged copy. The limit is at least 2 GB.                     | no               |
-| `NOT APPLIED`   | `old` doesn't occur exactly once, or `new` is the same text.                                                  | no               |
+| Result          | Meaning                                                                                                                              | Counts as caught |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ---------------- |
+| `CAUGHT`        | A test failed. The line names up to three of the tests that failed.                                                                  | yes              |
+| `MISSED`        | The run passed, so no test noticed the mistake.                                                                                      | no               |
+| `CRASHED`       | The run broke or ended early, for example because of an import, a `beforeAll` hook or `process.exit`.                                | no               |
+| `TIMED OUT`     | The run took 20 times as long as the unchanged copy, and no test had failed. The limit is at least 2 minutes and at most 30 minutes. | no               |
+| `OUT OF MEMORY` | The run held four times as much memory as the unchanged copy, and no test had failed. The limit is at least 2 GB.                    | no               |
+| `NOT APPLIED`   | `old` doesn't occur exactly once, or `new` is the same text.                                                                         | no               |
 
 Check that the tests named after `CAUGHT` are the ones that cover the planted mistake.
 

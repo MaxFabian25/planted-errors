@@ -48,9 +48,9 @@ that run's wall and CPU time, multiplied by the number of plants that apply plus
 The run goes on either way.
 
 A planted mistake can make a test loop for ever. The tool stops a plant's run when it takes 20 times as long as the
-unchanged copy, though never before 30 seconds and always after 30 minutes, or when it holds 4 times as much memory,
+unchanged copy, though never before 2 minutes and always after 30 minutes, or when it holds 4 times as much memory,
 though never below 2 GB. It reads the memory five times a second, on macOS and Linux only. A process in a process group
-of its own isn't counted.
+of its own isn't counted. The plant is TIMED OUT or OUT OF MEMORY, or CAUGHT when a test had already failed.
 
 Prints CAUGHT, CRASHED, MISSED, TIMED OUT, OUT OF MEMORY or NOT APPLIED for each plant, after the unchanged copy has
 passed. A CAUGHT line names the tests that failed. For \`bun test\`, those are its \`(fail) name\` lines, without the one it prints
@@ -90,9 +90,10 @@ const baselineOutcome = ({ output, status }: RunResult, isBunTest: boolean) => {
 };
 
 // How a run of the unchanged copy that failed ended.
-const ending = ({ output, status }: RunResult) =>
+const ending = ({ output, status, stopped }: RunResult) =>
   Option.match(status, {
-    onNone: () => output,
+    onNone: () =>
+      Option.match(stopped, { onNone: () => output, onSome: (s) => s.reason }),
     onSome: (code) =>
       `exited ${String(code)} and ended with:\n${splitLines(output).slice(-TAIL).join("\n")}`,
   });
@@ -139,7 +140,7 @@ export class Machine extends Context.Service<
       },
       groupMemory: groupMemory(),
       limitSeconds: 1800,
-      floorSeconds: 30,
+      floorSeconds: 120,
       floorBytes: 2e9,
       environment: { ...process.env },
     }),
@@ -213,6 +214,13 @@ const failedTests = (output: string, isBunTest: boolean) =>
     ),
   ).filter((name) => !isBunTest || !BUN_HOOK.test(name));
 
+// The line for a run with failed tests.
+const caughtLine = (label: string, names: ReadonlyArray<string>) => {
+  const more =
+    names.length > NAMED ? ` and ${String(names.length - NAMED)} more` : "";
+  return `CAUGHT ${label}: ${names.slice(0, NAMED).join(", ")}${more} failed`;
+};
+
 // The line for a failed run: CAUGHT with the tests it names, or CRASHED with its last line when it names none or ended
 // early.
 const outcome = (
@@ -226,9 +234,7 @@ const outcome = (
     const reason = finished ? "no test failed" : "bun test ended early";
     return `CRASHED ${label}: ${reason}, the run ended with: ${last.trim()}`;
   }
-  const more =
-    names.length > NAMED ? ` and ${String(names.length - NAMED)} more` : "";
-  return `CAUGHT ${label}: ${names.slice(0, NAMED).join(", ")}${more} failed`;
+  return caughtLine(label, names);
 };
 
 const message = (error: unknown) =>
@@ -441,12 +447,16 @@ const testEnvironment = (
   return result;
 };
 
-// The limits on one run, and the verdict on a plant whose run passed one.
+// The limits on one run, and the verdict on a run that the tool stopped because it passed one.
 interface Limits {
   readonly seconds: number;
   readonly bytes: number;
 }
-type Stopped = "TIMED OUT" | "OUT OF MEMORY";
+type Verdict = "TIMED OUT" | "OUT OF MEMORY";
+interface Stopped {
+  readonly verdict: Verdict;
+  readonly reason: string;
+}
 
 interface RunResult {
   // The exit status, negative for a signal, or none when the run passed a limit.
@@ -528,7 +538,7 @@ const run = (
     });
     let peakBytes = 0;
     const tooLong = Effect.sleep(Duration.seconds(limits.seconds)).pipe(
-      Effect.as<Stopped>("TIMED OUT"),
+      Effect.as<Verdict>("TIMED OUT"),
     );
     const tooMuchMemory = Option.match(machine.groupMemory, {
       onNone: () => Effect.never,
@@ -541,7 +551,7 @@ const run = (
             schedule: Schedule.spaced(BETWEEN_READINGS),
             until: (passed) => passed,
           }),
-          Effect.as<Stopped>("OUT OF MEMORY"),
+          Effect.as<Verdict>("OUT OF MEMORY"),
         ),
     });
     const ended = yield* Effect.promise(() => started.exited).pipe(
@@ -555,14 +565,18 @@ const run = (
       Option.fromNullishOr(usage),
       (used) => (Number(used.cpuTime.user) + Number(used.cpuTime.system)) / 1e6,
     );
+    const output = new TextDecoder().decode(fs.readFileSync(outputFile));
     if (typeof ended === "string") {
       return {
         status: Option.none(),
-        stopped: Option.some(ended),
-        output:
-          ended === "TIMED OUT"
-            ? `ran past ${String(limits.seconds)} s`
-            : `held more than ${gigabytes(limits.bytes)} of memory`,
+        stopped: Option.some({
+          verdict: ended,
+          reason:
+            ended === "TIMED OUT"
+              ? `took more than ${String(limits.seconds)} s`
+              : `held more than ${gigabytes(limits.bytes)} of memory`,
+        }),
+        output,
         cpuSeconds,
         peakBytes,
       } satisfies RunResult;
@@ -575,7 +589,7 @@ const run = (
     return {
       status: Option.some(status),
       stopped: Option.none(),
-      output: new TextDecoder().decode(fs.readFileSync(outputFile)),
+      output,
       cpuSeconds,
       peakBytes,
     } satisfies RunResult;
@@ -868,7 +882,11 @@ export const main = (argv: ReadonlyArray<string>) =>
         ) {
           const detail = Result.isFailure(probe)
             ? probe.failure.message
-            : splitLines(probe.success.output).slice(-TAIL).join("\n");
+            : Option.match(probe.success.stopped, {
+                onNone: () =>
+                  splitLines(probe.success.output).slice(-TAIL).join("\n"),
+                onSome: ({ reason }) => `The checker ${reason}.`,
+              });
           yield* stdio.err(
             `Lint control failed: expected exit 1 and a new "${diagnostic}". Check ignored paths and the checker.\n${detail}\n`,
           );
@@ -923,8 +941,19 @@ export const main = (argv: ReadonlyArray<string>) =>
         const { status, stopped, output } = planted.success;
         const finished = !isBunTest || BUN_RAN.test(output);
         if (Option.isSome(stopped)) {
+          const { verdict, reason } = stopped.value;
+          // A linter's run has to end by itself, because its exit status says whether it worked.
+          const names =
+            rule === undefined
+              ? failedTests(output, isBunTest).filter(
+                  (name) => !printed.has(name),
+                )
+              : [];
+          caught += names.length > 0 ? 1 : 0;
           yield* stdio.out(
-            `${stopped.value} ${label}: the test ${output}, so it doesn't count as caught\n`,
+            names.length > 0
+              ? `${caughtLine(label, names)}, and the run was stopped because it ${reason}\n`
+              : `${verdict} ${label}: the run ${reason} and no test had failed, so it doesn't count as caught\n`,
           );
         } else if (Option.contains(status, 0) && finished) {
           yield* stdio.out(`MISSED ${label}\n`);

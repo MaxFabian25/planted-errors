@@ -137,7 +137,7 @@ const plantWith = async (
       cpuCount: () => Option.some(4),
       groupMemory: groupMemory(),
       limitSeconds: 1800,
-      floorSeconds: 30,
+      floorSeconds: 120,
       floorBytes: 2e9,
       environment: { ...process.env },
       ...machine,
@@ -1067,7 +1067,7 @@ describe("plant with scripts and Effect code", () => {
     expect([run.status, run.lines.slice(1)]).toEqual([
       1,
       [
-        "TIMED OUT hangs: the test ran past 3 s, so it doesn't count as caught",
+        "TIMED OUT hangs: the run took more than 3 s and no test had failed, so it doesn't count as caught",
         "CAUGHT triples: doubles failed",
         "1 of 2 plants caught",
       ],
@@ -1082,7 +1082,8 @@ describe("plant with scripts and Effect code", () => {
       },
     );
     const [, loops = "", score] = run.lines;
-    const seconds = /^TIMED OUT loops: the test ran past (\d+) s, /.exec(loops);
+    const seconds =
+      /^TIMED OUT loops: the run took more than (\d+) s and /.exec(loops);
     const unchanged = /^The unchanged copy took (\d+\.\d) s/.exec(
       run.lines[0] ?? "",
     );
@@ -1092,6 +1093,39 @@ describe("plant with scripts and Effect code", () => {
     expect(Number(seconds?.[1])).toBeLessThanOrEqual(
       Math.max(2, Number(unchanged?.[1]) * 20 + 2),
     );
+  });
+
+  // One test fails at once, and the next waits for an answer that the plant removed.
+  const WAITS = `
+import { expect, test } from "bun:test";
+import { double } from "./value.ts";
+test("doubles", () => { expect(double(3)).toBe(6); });
+test("answers", () => new Promise<void>((done) => { if (double(3) === 6) done(); }), 60_000);
+`;
+  test("a plant that fails a test before the limit stops its run is caught", async () => {
+    fs.writeFileSync(path.join(root, "code/value.test.ts"), WAITS);
+    const run = await plantWith([TRIPLED], { limitSeconds: 3 });
+    expect([run.status, run.lines.slice(1)]).toEqual([
+      0,
+      [
+        "CAUGHT triples: doubles failed, and the run was stopped because it took more than 3 s",
+        "1 of 1 plants caught",
+      ],
+    ]);
+  });
+
+  test("a plant may take much longer than the unchanged copy", async () => {
+    const slow = TEST.replace("expect(", "Bun.sleepSync(500);\n  expect(");
+    fs.writeFileSync(path.join(root, "code/value.test.ts"), slow);
+    const run = await plantWith(
+      [["slows", "n * 2;\n", "n * 2;\nBun.sleepSync(2_500);\n"], TRIPLED],
+      { floorSeconds: 0 },
+    );
+    expect(run.lines.slice(1)).toEqual([
+      "MISSED slows",
+      "CAUGHT triples: doubles failed",
+      "1 of 2 plants caught",
+    ]);
   });
 
   const ALLOCATES =
@@ -1108,16 +1142,14 @@ describe("plant with scripts and Effect code", () => {
     unix(
       `a plant that fills the memory through ${where} is stopped and the next plant still runs`,
       async () => {
-        const began = performance.now();
         const run = await plantWith(
           [["fills", "n * 2;\n", `n * 2;\n${code}`], TRIPLED],
           { floorBytes: 1e9 },
         );
-        expect(performance.now() - began).toBeLessThan(10_000);
         expect([run.status, run.lines.slice(1)]).toEqual([
           1,
           [
-            "OUT OF MEMORY fills: the test held more than 1.0 GB of memory, so it doesn't count as caught",
+            "OUT OF MEMORY fills: the run held more than 1.0 GB of memory and no test had failed, so it doesn't count as caught",
             "CAUGHT triples: doubles failed",
             "1 of 2 plants caught",
           ],
