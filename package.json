@@ -16,7 +16,7 @@
   "bugs": "https://github.com/MaxFabian25/planted-errors/issues",
   "license": "MIT",
   "type": "module",
-  "packageManager": "bun@1.4.5",
+  "packageManager": "bun@1.5.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/MaxFabian25/planted-errors.git"
@@ -46,19 +46,15 @@
     "lint": "effect-tsgo oxlint --type-aware",
     "format": "bun fmt",
     "format:check": "bun fmt --check",
-    "check": "bun run typecheck && bun run lint",
-    "test": "export BUN_TEST_OPTIONS=\"$BUN_OPTIONS\"; [ -z \"$BUN_OPTIONS\" ] || export BUN_OPTIONS=; env bun --no-env-file scripts/run-tests.ts",
+    "check": "effect-tsgo oxlint --type-aware --type-check",
+    "test": "bun test --timeout=180000 tests",
     "verify": "bun run build && bun run check && bun run test"
   },
   "devDependencies": {
-    "@effect/tsgo": "0.77.1",
-    "@oxlint/plugins": "1.97.0",
-    "@types/bun": "1.4.5",
+    "@effect/vitest": "4.2.1",
+    "@types/bun": "1.5.0",
     "effect": "4.2.1",
-    "effect-config": "github:MaxFabian25/effect-config#caa8c11",
-    "oxlint": "1.97.0",
-    "oxlint-tsgolint": "7.0.2009",
-    "typescript": "7.0.2",
+    "effect-config": "github:MaxFabian25/effect-config#942bcd40dfd8efa8300242b4b8bda2bcb65415e9",
     "vite-plus": "1.11.1"
   },
   "overrides": {

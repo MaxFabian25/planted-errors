@@ -16,17 +16,17 @@ concurrency:
 jobs:
   verify:
     name: Verify
-    uses: MaxFabian25/effect-config/.github/workflows/effect-verify.yml@e825a0923bb19c17499f534d65729333eb64ba06
+    uses: MaxFabian25/effect-config/.github/workflows/effect-verify.yml@942bcd40dfd8efa8300242b4b8bda2bcb65415e9
     with:
       runs-on: ubuntu-latest
       timeout-minutes: 15
-      bun-version: "1.4.5"
+      combined-type-check: true
       run-doctor: false
       run-actionlint: false
       test-command: bun run build && bun run test
       pull-request-test-command: |
         bun run build
-        bun --no-env-file scripts/docs-only.ts || VP_REMOTE_CACHE=off bun run test
+        bun --no-env-file scripts/docs-only.ts || bun run test
 
   main:
     needs: verify
@@ -35,7 +35,7 @@ jobs:
       actions: read
       contents: write
       issues: write
-    uses: MaxFabian25/effect-config/.github/workflows/main-status.yml@e825a0923bb19c17499f534d65729333eb64ba06
+    uses: MaxFabian25/effect-config/.github/workflows/main-status.yml@942bcd40dfd8efa8300242b4b8bda2bcb65415e9
     with:
       runs-on: ubuntu-latest
       results: ${{ toJSON(needs) }}
