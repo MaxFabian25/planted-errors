@@ -31,13 +31,14 @@
     "planted-errors": "./dist/planted-errors.js"
   },
   "files": [
-    "dist",
+    "dist/planted-errors.js",
     "examples",
     "THIRD_PARTY_LICENSES.md"
   ],
   "scripts": {
     "prepare": "effect-tsgo patch --typescript --oxlint",
     "build": "bun build src/plant.ts --target=bun --outfile=dist/planted-errors.js",
+    "prepublishOnly": "bun --no-env-file scripts/require-tested.ts",
     "prepack": "bun run build",
     "typecheck": "effect-tsgo tsc --noEmit",
     "lint": "effect-tsgo oxlint --type-aware",
