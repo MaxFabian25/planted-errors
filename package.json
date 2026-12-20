@@ -44,7 +44,7 @@
     "format": "bun fmt",
     "format:check": "bun fmt --check",
     "check": "bun run typecheck && bun run lint",
-    "test": "bun --no-env-file --bun vp test run",
+    "test": "BUN_TEST_CALLER_MODE=$NODE_ENV NODE_ENV=test bun --bun vp test run",
     "verify": "bun run build && bun run check && bun run test"
   },
   "devDependencies": {
