@@ -1,15 +1,18 @@
 import { spawn } from "bun";
 
-// Load test files before preloads can set defaults for the same variables.
-const { BUN_TEST_OPTIONS: options = "", ...env } = process.env;
-const files = /(?:^|\s)["']?--(?:no-)?env-file(?:=|["']?(?:\s|$))/.test(options)
-  ? []
-  : ["--env-file=.env", "--env-file=.env.test", "--env-file=.env.test.local"];
-
+// Defer Bun's file loading and preloads to the test workers.
+const mode = process.env["NODE_ENV"] ?? "test";
 const tests = spawn(
-  [process.execPath, ...files, "run", "test:vitest", ...Bun.argv.slice(2)],
+  [process.execPath, "--bun", "vp", "test", "run", ...Bun.argv.slice(2)],
   {
-    env: { ...env, BUN_OPTIONS: options, NODE_ENV: env["NODE_ENV"] ?? "test" },
+    env: {
+      ...process.env,
+      BUN_TEST_CALLER_MODE: mode,
+      BUN_TEST_OPTIONS:
+        process.env["BUN_TEST_OPTIONS"] || process.env["BUN_OPTIONS"],
+      BUN_OPTIONS: "--no-env-file",
+      NODE_ENV: mode,
+    },
     stdio: ["inherit", "inherit", "inherit"],
   },
 );

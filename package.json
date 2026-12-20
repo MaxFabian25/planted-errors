@@ -44,8 +44,7 @@
     "format": "bun fmt",
     "format:check": "bun fmt --check",
     "check": "bun run typecheck && bun run lint",
-    "test": "env BUN_TEST_OPTIONS=\"$BUN_OPTIONS\" BUN_OPTIONS= bun --no-env-file scripts/run-tests.ts",
-    "test:vitest": "BUN_TEST_CALLER_MODE=$NODE_ENV NODE_ENV=test bun --bun vp test run",
+    "test": "export BUN_TEST_OPTIONS=\"$BUN_OPTIONS\"; [ -z \"$BUN_OPTIONS\" ] || export BUN_OPTIONS=; env bun --no-env-file scripts/run-tests.ts",
     "verify": "bun run build && bun run check && bun run test"
   },
   "devDependencies": {
