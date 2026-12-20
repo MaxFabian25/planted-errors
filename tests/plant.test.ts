@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -1281,7 +1281,7 @@ test("answers", () => new Promise<void>((done) => { if (double(3) === 6) done();
 });
 
 // Each of these tests copies Vitest's packages for several runs.
-describe("a test file for Vitest", { timeout: 180_000 }, () => {
+describe("a test file for Vitest", () => {
   const manifestOf = Schema.decodeSync(
     Schema.fromJsonString(Schema.Record(Schema.String, Schema.Json)),
     { onExcessProperty: "error" },
@@ -1405,20 +1405,20 @@ describe("a test file for Vitest", { timeout: 180_000 }, () => {
       ],
       [root],
     );
-    const crashed = (label: string, end: string): unknown =>
-      expect.stringMatching(`^CRASHED ${label}: .*${end}`);
-    expect([run.status, run.lines], run.error).toEqual([
-      1,
-      [
-        crashed("does not load", "no test failed, .*: broken$"),
-        crashed("is no code", "no test failed, "),
-        crashed("exits", "no test failed, .*process\\.exit"),
-        crashed("fails outside a test", "no test failed, .*: late$"),
-        crashed("hook throws", "no test failed, .*: down$"),
-        crashed("ends Vitest", "Vitest ended early, "),
-        "0 of 6 plants caught",
-      ],
-    ]);
+    expect(run.status, run.error).toBe(1);
+    const expectedLines: ReadonlyArray<RegExp> = [
+      /^CRASHED does not load: .*no test failed, .*: broken$/u,
+      /^CRASHED is no code: .*no test failed, /u,
+      /^CRASHED exits: .*no test failed, .*process\.exit/u,
+      /^CRASHED fails outside a test: .*no test failed, .*: late$/u,
+      /^CRASHED hook throws: .*no test failed, .*: down$/u,
+      /^CRASHED ends Vitest: .*Vitest ended early, /u,
+      /^0 of 6 plants caught$/u,
+    ];
+    expect(run.lines, run.error).toHaveLength(expectedLines.length);
+    for (const [index, pattern] of expectedLines.entries()) {
+      expect(run.lines[index], run.error).toMatch(pattern);
+    }
   });
 
   test("an unchanged copy in which no test runs stops the tool, and so does one that fails", () => {

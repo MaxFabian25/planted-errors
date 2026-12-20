@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempDisposableSync, writeFileSync } from "node:fs";
 import { devNull, tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, test } from "vite-plus/test";
+import { expect, test } from "bun:test";
 
 test("only verified edits to existing guides can skip the integration suite", () => {
   using repo = mkdtempDisposableSync(join(tmpdir(), "docs-only-"));

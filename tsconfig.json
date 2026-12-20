@@ -1,9 +1,9 @@
 {
-  "$schema": "./node_modules/@effect/tsgo/schema.json",
+  "$schema": "./node_modules/effect-config/dist/effect-tsgo/schema.json",
   "extends": "effect-config/tsconfig/base.json",
   "compilerOptions": {
     "types": ["bun"],
     "allowImportingTsExtensions": true
   },
-  "include": ["src", "scripts", "tests", "vite.config.ts"]
+  "include": ["src", "scripts", "tests"]
 }

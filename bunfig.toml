@@ -9,3 +9,6 @@ minimumReleaseAge = 86400
 flavor = "prettier"
 printWidth = 80
 ignorePatterns = ["dist/**"]
+
+[test]
+timeout = 180000
