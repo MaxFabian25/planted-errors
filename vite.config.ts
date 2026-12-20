@@ -7,8 +7,7 @@ const suffix = "[._]{test,spec}.{ts,tsx,mts,cts,js,jsx,mjs,cjs}".replace(
 );
 
 const callerMode = process.env["BUN_TEST_CALLER_MODE"];
-const options =
-  process.env[callerMode === undefined ? "BUN_OPTIONS" : "BUN_TEST_OPTIONS"];
+const options = process.env["BUN_TEST_OPTIONS"];
 const files = /(?:^|\s)["']?--(?:no-)?env-file(?:=|["']?(?:\s|$))/.test(
   options ?? "",
 )
@@ -35,7 +34,9 @@ export default defineConfig({
         return new ForksPoolWorker({ ...worker, env });
       },
     },
-    execArgv: files,
+    ...(callerMode === undefined
+      ? { env: { NODE_ENV: "test" }, execArgv: ["--no-env-file"] }
+      : { execArgv: files }),
     include: [`**/*tests*/**/*${suffix}`, `**/*tests*${suffix}`],
     exclude: ["**/node_modules/**", "**/.*/**"],
     // Most tests start several runs of a test runner, which can take long on a busy machine.
