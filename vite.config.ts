@@ -9,7 +9,7 @@ export default defineConfig({
   envDir: false,
   oxc: { include: /\.([cm]?ts|[jt]sx)$/ },
   test: {
-    env: { NODE_ENV: process.env["BUN_TEST_CALLER_MODE"] || "test" },
+    env: { NODE_ENV: process.env["BUN_TEST_CALLER_MODE"] ?? "test" },
     execArgv: ["--no-env-file"],
     include: [`**/*tests*/**/*${suffix}`, `**/*tests*${suffix}`],
     exclude: ["**/node_modules/**", "**/.*/**"],
