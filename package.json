@@ -32,7 +32,9 @@
   },
   "files": [
     "dist/planted-errors.js",
-    "examples",
+    "examples/price/plants.json",
+    "examples/price/price.test.ts",
+    "examples/price/price.ts",
     "THIRD_PARTY_LICENSES.md"
   ],
   "scripts": {
