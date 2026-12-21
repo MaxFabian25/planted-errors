@@ -319,6 +319,7 @@ describe("baseline coverage", () => {
       const result = plant(cases, flag, lint);
       const caught = status === 1 && target === "value.ts";
       expect(result.error).toContain("Verified lint control");
+      expect(result.error).not.toContain("printed nothing");
       expect(result.status).toBe(caught ? 0 : 1);
       expect(result.lines[0]).toMatch(
         caught ? /^CAUGHT triples/ : /^CRASHED triples/,
@@ -1419,9 +1420,20 @@ describe("a Python test file", () => {
   );
 
   python("an empty unittest selection stops before scoring", () => {
-    const run = plant([PY_TRIPLED], ["--", "-k", "unmatched"], py);
-    expect([run.status, run.lines]).toEqual([2, []]);
-    expect(run.error).toContain(empty);
+    // Without its exit, unittest leaves the code 0, as Python before 3.12 always does.
+    for (const main of ["unittest.main()", "unittest.main(exit=False)"]) {
+      writeTest(PY_TEST.replace("unittest.main()", main));
+      const run = plant([PY_TRIPLED], ["--", "-k", "unmatched"], py);
+      expect([run.status, run.lines], main).toEqual([2, []]);
+      expect(run.error).toContain(empty);
+    }
+    // One of two suites is empty.
+    writeTest(
+      `${FIND_SOURCE}${UNITTEST_CLASS}run = unittest.TextTestRunner().run\nrun(unittest.TestSuite())\nsuite = unittest.defaultTestLoader.loadTestsFromTestCase(Value)\nsys.exit(not run(suite).wasSuccessful())\n`,
+    );
+    const suites = plant([PY_TRIPLED], [], py);
+    expect([suites.status, suites.lines], suites.error).toEqual(caught);
+    writeTest(PY_TEST);
     const selected = plant([PY_TRIPLED], ["--", "-k", "double"], py);
     expect([selected.status, selected.lines], selected.error).toEqual(caught);
   });
@@ -1453,10 +1465,41 @@ describe("a Python test file", () => {
       path.join(root, "code/value.py"),
       PY_SOURCE.replace("* 2", "* 5"),
     );
-    const run = plant([["triples", "number * 5", "number * 3"]], [], py);
-    expect([run.status, run.lines]).toEqual([2, []]);
-    expect(run.error).toContain("exited 1 and ended with:");
-    expect(run.error).toContain("AssertionError: 15 != 6");
+    for (const [main, status] of [
+      ["unittest.main()", 1],
+      ["unittest.main(exit=False)", 0],
+    ] as const) {
+      writeTest(PY_TEST.replace("unittest.main()", main));
+      const run = plant([["triples", "number * 5", "number * 3"]], [], py);
+      expect([run.status, run.lines]).toEqual([2, []]);
+      expect(run.error).toContain(`exited ${String(status)} and ended with:`);
+      expect(run.error).toContain("AssertionError: 15 != 6");
+    }
+  });
+
+  python("a failed test counts when the file hides it with exit=False", () => {
+    // The first run is the code's own, which is meant to fail.
+    const nested =
+      "class Broken(unittest.TestCase):\n    def runTest(self):\n        self.fail()\n\n\nunittest.TextTestRunner().run(Broken())\n";
+    writeTest(
+      PY_TEST.replace(
+        "unittest.main()",
+        `${nested}unittest.main(exit=False, argv=["", "Value"])`,
+      ),
+    );
+    const run = plant(
+      [PY_TRIPLED, ["relabels", "n={number}", "N={number}"]],
+      [],
+      py,
+    );
+    expect([run.status, run.lines], run.error).toEqual([
+      1,
+      [
+        "CAUGHT triples: test_double failed",
+        "MISSED relabels",
+        "1 of 2 plants caught",
+      ],
+    ]);
   });
 
   python(
@@ -1619,7 +1662,7 @@ describe("a Python test file", () => {
         ],
       ]);
       writeTest(
-        `${FIND_SOURCE}from value import double\nif double(3) != 6:\n    print('FAIL  doubles', flush=True)\n    while True: pass\n`,
+        `${FIND_SOURCE}from value import double\nif double(3) != 6:\n    print('FAIL  doubles')\n    while True: pass\n`,
       );
       const script = await plantWith([PY_TRIPLED], machine, py);
       expect([script.status, script.lines.slice(-2)]).toEqual([
@@ -1659,8 +1702,113 @@ describe("a Python test file", () => {
           [`CAUGHT triples: ${name} failed`, "1 of 1 plants caught"],
         ]);
       }
+      // A hook that fails is no failed test here either.
+      fs.writeFileSync(
+        path.join(root, "code/value.test.ts"),
+        `${TEST.replace("{ expect", "{ beforeAll, expect").replace("expect(double(3)).toBe(6);", "")}beforeAll(() => { if (double(3) !== 6) throw new Error("no fixture"); });\n`,
+      );
+      fs.writeFileSync(
+        path.join(root, "code/check.ts"),
+        runs('[process.execPath, "test", "./value.test.ts"]'),
+      );
+      const hook = plant([TRIPLED], [], {
+        source: "value.ts",
+        test: "check.ts",
+      });
+      expect([hook.status, hook.lines], hook.error).toEqual([
+        1,
+        [
+          expect.stringMatching(/^CRASHED triples: no test failed, /),
+          "0 of 1 plants caught",
+        ],
+      ]);
     },
   );
+
+  python("a test file that unittest's search can't load fails no test", () => {
+    // unittest makes up a test for such a file and reports it as an error.
+    fs.writeFileSync(
+      path.join(root, "code/run_tests.py"),
+      `${FIND_SOURCE}import unittest\nunittest.main(module=None, argv=["", "discover", "-s", str(Path(__file__).parent)])\n`,
+    );
+    fs.writeFileSync(
+      path.join(root, "code/check.ts"),
+      `const done = Bun.spawnSync([${JSON.stringify(PYTHON)}, "-m", "unittest"], { cwd: import.meta.dir, stdout: "inherit", stderr: "inherit" });\nprocess.exit(done.exitCode);\n`,
+    );
+    writeTest(PY_TEST.replace("unittest.main()", ""));
+    for (const file of ["run_tests.py", "check.ts"]) {
+      const run = plant(
+        [
+          PY_TRIPLED,
+          ["breaks the syntax", "def double(number):", "def double(number:"],
+          ["renames the function", "def double(", "def twice("],
+        ],
+        [],
+        { source: "value.py", test: file },
+      );
+      expect([run.status, run.lines], run.error).toEqual([
+        1,
+        [
+          "CAUGHT triples: test_double failed",
+          expect.stringMatching(/^CRASHED breaks the syntax: no test failed, /),
+          expect.stringMatching(
+            /^CRASHED renames the function: no test failed, /,
+          ),
+          "1 of 3 plants caught",
+        ],
+      ]);
+    }
+  });
+
+  test("a line of bun test is no failed test when no bun test ran", () => {
+    fs.writeFileSync(
+      path.join(root, "code/check.ts"),
+      'import { double } from "./value.ts";\nif (double(3) !== 6) { console.log("(fail) answers"); process.exit(1); }\n',
+    );
+    const run = plant([TRIPLED], [], { source: "value.ts", test: "check.ts" });
+    expect([run.status, run.lines], run.error).toEqual([
+      1,
+      [
+        "CRASHED triples: no test failed, the run ended with: (fail) answers",
+        "0 of 1 plants caught",
+      ],
+    ]);
+  });
+
+  python("a line that the code prints is no heading of unittest", () => {
+    const logs = [
+      "logs and triples",
+      "return number * 2",
+      'print("ERROR: disk is full")\n    return number * 3',
+    ];
+    // The planted mistake makes a test pass that was expected to fail.
+    writeTest(
+      PY_TEST.replace(
+        "    def test_double",
+        "    @unittest.expectedFailure\n    def test_double",
+      ).replace("double(3), 6", "double(3), 9"),
+    );
+    const run = plant([logs], [], py);
+    expect([run.status, run.lines], run.error).toEqual([
+      1,
+      [
+        expect.stringMatching(/^CRASHED logs and triples: no test failed, /),
+        "0 of 1 plants caught",
+      ],
+    ]);
+    // The tests pass, and a later step of the file fails.
+    writeTest(
+      `${PY_TEST.replace("unittest.main()", "unittest.main(exit=False)")}import value\nif not hasattr(value, "label"):\n    print("ERROR: could not build")\n    sys.exit(1)\n`,
+    );
+    const step = plant([["drops label", "def label(", "def tag("]], [], py);
+    expect([step.status, step.lines], step.error).toEqual([
+      1,
+      [
+        "CRASHED drops label: no test failed, the run ended with: ERROR: could not build",
+        "0 of 1 plants caught",
+      ],
+    ]);
+  });
 });
 
 // Each of these tests copies Vitest's packages for several runs.

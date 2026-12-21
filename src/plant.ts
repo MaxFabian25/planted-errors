@@ -38,7 +38,7 @@ the copy are rejected. Each copy leaves out every \`__pycache__\`, \`.venv\` and
 git in its copy fails there. With --keep-git the copies keep \`.git\`; a ROOT whose \`.git\` is a file, as in a linked
 worktree, then stops the run, because its copies would share the original's index and branches.
 TEST runs in the copy of the folder you are in, or of ROOT when you are outside it, so it finds the same bunfig.toml,
-.env and relative paths as your own runs. A \`.py\` file runs as \`python3 -I -B TEST\`, with \`python\` on Windows, so a
+.env and relative paths as your own runs. A \`.py\` file runs as \`python3 -I -B -u TEST\`, with \`python\` on Windows, so a
 unittest file has to call \`unittest.main()\` itself. For any other file, what TEST itself imports decides how it runs. A
 file that imports \`vitest\`, \`vite-plus/test\` or \`@effect/vitest\` runs under Vitest on Bun, as \`vp test run TEST\` when
 ROOT holds Vite+ and as \`vitest run TEST\` otherwise. A file that imports \`bun:test\`, or none of these, runs as
@@ -74,20 +74,20 @@ Ctrl-C, a kill and a closed terminal stop the tool and TEST, and delete the copi
 \`nohup\` too, so use a job runner such as \`tmux\` for a long run. Ctrl-Z pauses the tool, and TEST runs on.
 
 Prints CAUGHT, CRASHED, MISSED, TIMED OUT, OUT OF MEMORY or NOT APPLIED for each plant, after the unchanged copy has
-passed. A CAUGHT line names the tests that failed. For \`bun test\`, those are its \`(fail) name\` lines, without the one it prints
-for a beforeAll or afterAll hook. For Vitest, they are the tests of TEST that it reports as failed to a reporter which the
-tool adds. That one and Vitest's default reporter replace those in your configuration. For a Python file, they are
-unittest's \`FAIL: name\` and \`ERROR: name\` headings when the run holds its \`Ran N tests\` line. For any other file, they
-are the lines that it prints as \`FAIL\`, two spaces and the check's name, which ends at the next two spaces, and what
-\`bun test\` or unittest names when the file runs one of them and passes on its output. A name that the unchanged copy also
-printed does not count. Check that those are the tests of the planted behaviour. A run that fails but
-names no failed test, as a plant that stops the file from loading does, or a \`bun test\` or Vitest run that ends before its
-summary, is CRASHED. That line gives the run's last line, or Vitest's first error outside a test, and the plant counts as
-not caught.
+passed. A CAUGHT line names the tests that failed. For \`bun test\`, those are its \`(fail) name\` lines, without the one it
+prints for a beforeAll or afterAll hook. For Vitest, they are the tests of TEST that it reports as failed to a reporter
+which the tool adds. That one and Vitest's default reporter replace those in your configuration. For a Python file, they
+are unittest's \`FAIL: name\` and \`ERROR: name\` headings when the run holds its \`Ran N tests\` line, without the one for a
+file that unittest can't load. For any other file, they are the lines that it prints as \`FAIL\`, two spaces and the
+check's name, which ends at the next two spaces, and what \`bun test\` or unittest names when the file runs one of them
+and passes on its output. A name that the unchanged copy also printed does not count. Check that those are the tests of
+the planted behaviour. A run that fails but names no failed test, as a plant that stops the file from loading does, or a
+\`bun test\` or Vitest run that ends before its summary, is CRASHED. That line gives the run's last line, or Vitest's
+first error outside a test, and the plant counts as not caught.
 When a run ends, the tool ends the processes that the run left, except one in a process group of its own, such as one
-started with \`detached: true\`. On Windows it ends only TEST itself. Once a plant was caught, the unchanged copy runs again after the last plant. If it fails
-then, a failed test left something outside its copy or a test does not always pass, so a CAUGHT line can be wrong and
-the tool prints no score.
+started with \`detached: true\`. On Windows it ends only TEST itself. Once a plant was caught, the unchanged copy runs
+again after the last plant. If it fails then, a failed test left something outside its copy or a test does not always
+pass, so a CAUGHT line can be wrong and the tool prints no score.
 Exits 0 when every plant was caught, 1 when one was not, and 2, with the reason on stderr, when the unchanged
 copy fails or the arguments are wrong.
 `;
@@ -99,10 +99,12 @@ const BUN_RAN = /^Ran \d+ tests? across /m; // bun test's last line, missing whe
 const BUN_UNMATCHED = /^error: regex .* matched 0 tests\. Searched /m;
 // A failed check of a TEST that prints its own lines, such as "FAIL  totals match  expected 3, got 4"
 const FAILED_CHECK = /^FAIL {2}(\S.*?)(?: {2}|$)/gm;
-const UNITTEST_FAILED = /^(?:FAIL|ERROR): (\S+)/gm; // unittest's heading of a failed test
-const UNITTEST_RAN = /^Ran \d+ tests? in /m; // unittest's last line but one, which only its runs hold
-const UNITTEST_RAN_NONE = /^Ran 0 tests? in /m;
-const UNITTEST_NOT_OK = /^FAILED\b/m; // unittest's last line when a test or a setup failed
+// unittest's heading of a failed test, below the line that it draws above each one. It gives a file that its search
+// can't load a heading too, as a _FailedTest of its own.
+const UNITTEST_FAILED =
+  /={70}\r?\n(?:FAIL|ERROR): (?!\S+ \(unittest\.loader\._FailedTest\b)(\S+)/gm;
+// How unittest ends a run: the number of tests that it started, an empty line and its verdict. Only its runs hold it.
+const UNITTEST_SUMMARY = /^Ran (\d+) tests? in .*\r?\n\r?\n(\w+)/gm;
 
 // What a run says about its tests.
 interface Results {
@@ -142,10 +144,18 @@ const lastLine = (output: string) =>
 const bunFailures = (output: string) =>
   matches(output, BUN_FAILED).filter((name) => !BUN_HOOK.test(name));
 
+const unittestRuns = (output: string) =>
+  [...output.matchAll(UNITTEST_SUMMARY)].map(([, tests, verdict]) => ({
+    ranNone: tests === "0",
+    failed: verdict === "FAILED",
+  }));
+
 // The failed tests that a program of its own names: its own lines, and those of a bun test or unittest that it ran.
 const printedFailures = (output: string) =>
   unique([
-    ...(UNITTEST_RAN.test(output) ? matches(output, UNITTEST_FAILED) : []),
+    ...(unittestRuns(output).length > 0
+      ? matches(output, UNITTEST_FAILED)
+      : []),
     ...(BUN_RAN.test(output) ? bunFailures(output) : []),
     ...matches(output, FAILED_CHECK),
   ]);
@@ -198,22 +208,25 @@ const python = (usesUnittest: boolean): Runner => ({
     if (program === null) {
       throw new Error("no python3 or python on PATH runs the test");
     }
-    return [program, "-I", "-B", test];
+    // Without -u, what a script printed before the tool stops it is lost.
+    return [program, "-I", "-B", "-u", test];
   },
   read: ({ output, status }) => {
-    const ranNone = UNITTEST_RAN_NONE.test(output);
-    // An error in setUpClass runs no test either. A file can hide it with `unittest.main(exit=False)`, which exits 0.
-    const setupFailed = ranNone && UNITTEST_NOT_OK.test(output);
+    const runs = unittestRuns(output);
+    // `unittest.main(exit=False)` exits 0 when a test fails. A test can run a unittest of its own, so the last one counts.
+    const failed = runs.at(-1)?.failed ?? false;
     return {
-      passed: Option.contains(status, 0) && !setupFailed,
-      failed: UNITTEST_RAN.test(output)
-        ? matches(output, UNITTEST_FAILED)
-        : printedFailures(output),
+      passed: Option.contains(status, 0) && !failed,
+      failed:
+        runs.length > 0
+          ? matches(output, UNITTEST_FAILED)
+          : printedFailures(output),
       finished: true,
-      // Python 3.12 and later exit 5 when no test ran.
+      // An error in setUpClass runs no test either. Python 3.12 and later exit 5 when no test ran.
       empty:
-        ranNone &&
-        !setupFailed &&
+        runs.length > 0 &&
+        runs.every(({ ranNone }) => ranNone) &&
+        !failed &&
         (Option.contains(status, 0) || Option.contains(status, 5)),
       last: lastLine(output),
     };
