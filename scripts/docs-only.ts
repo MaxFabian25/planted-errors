@@ -9,13 +9,21 @@ const isPullRequest = Schema.is(
   }),
 );
 
+const decodeEventJson = Schema.decodeEffect(
+  Schema.fromJsonString(Schema.Unknown),
+  { onExcessProperty: "error" },
+);
+
 const docsOnly = Effect.gen(function* () {
   const { BASE_SHA, GITHUB_SHA, GITHUB_EVENT_PATH } = process.env;
   if (!BASE_SHA || !GITHUB_SHA || !GITHUB_EVENT_PATH) return false;
-  const event: unknown = yield* Effect.try({
-    try: (): unknown => JSON.parse(readFileSync(GITHUB_EVENT_PATH, "utf8")),
+  const rawEvent = yield* Effect.try({
+    try: () => readFileSync(GITHUB_EVENT_PATH, "utf8"),
     catch: () => "EventUnavailable",
   });
+  const event: unknown = yield* decodeEventJson(rawEvent).pipe(
+    Effect.mapError(() => "EventUnavailable"),
+  );
   if (!isPullRequest(event) || event.pull_request.base.sha !== BASE_SHA)
     return false;
 
