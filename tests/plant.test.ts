@@ -1809,6 +1809,142 @@ describe("a Python test file", () => {
       ],
     ]);
   });
+
+  describe("unittest's verdict decides, not a banner that the code prints", () => {
+    const BANNER = 'print("=" * 80); print("ERROR: disk is full")';
+    const crashed = [
+      1,
+      [
+        expect.stringMatching(/^CRASHED plant: no test failed, /),
+        "0 of 1 plants caught",
+      ],
+    ];
+    const LOGS = `return number * 2`;
+
+    python("when the code ends the run while it loads", () => {
+      fs.writeFileSync(
+        path.join(root, "code/check.ts"),
+        `const done = Bun.spawnSync([${JSON.stringify(PYTHON)}, "-u", "-m", "unittest"], { cwd: import.meta.dir, stdout: "inherit", stderr: "inherit" });\nprocess.exit(done.exitCode);\n`,
+      );
+      writeTest(PY_TEST.replace("unittest.main()", ""));
+      const run = plant(
+        [
+          [
+            "plant",
+            "def label(",
+            `${BANNER}\nraise SystemExit(1)\n\n\ndef label(`,
+          ],
+        ],
+        [],
+        { source: "value.py", test: "check.ts" },
+      );
+      expect([run.status, run.lines], run.error).toEqual(crashed);
+    });
+
+    python("when a later step of the file fails", () => {
+      writeTest(
+        `${PY_TEST.replace("unittest.main()", "unittest.main(exit=False)")}import value\nif not hasattr(value, "label"):\n    ${BANNER}\n    sys.exit(1)\n`,
+      );
+      const run = plant([["plant", "def label(", "def tag("]], [], py);
+      expect([run.status, run.lines], run.error).toEqual(crashed);
+    });
+
+    python("when a test passes that was expected to fail", () => {
+      writeTest(
+        PY_TEST.replace(
+          "    def test_double",
+          "    @unittest.expectedFailure\n    def test_double",
+        ).replace("double(3), 6", "double(3), 9"),
+      );
+      const run = plant(
+        [["plant", LOGS, `${BANNER}\n    return number * 3`]],
+        [],
+        py,
+      );
+      expect([run.status, run.lines], run.error).toEqual(crashed);
+    });
+
+    python("when a test fails as expected and a later step fails", () => {
+      writeTest(
+        `${PY_TEST.replace(
+          "    def test_double",
+          "    @unittest.expectedFailure\n    def test_double",
+        )
+          .replace("double(3), 6", "double(3), 9")
+          .replace(
+            "unittest.main()",
+            "unittest.main(exit=False)",
+          )}sys.exit(double(1) != 2)\n`,
+      );
+      const run = plant(
+        [["plant", LOGS, `${BANNER}\n    return number * 4`]],
+        [],
+        py,
+      );
+      expect([run.status, run.lines], run.error).toEqual(crashed);
+    });
+
+    python("when the error of a file that doesn't load holds one", () => {
+      fs.writeFileSync(
+        path.join(root, "code/run_tests.py"),
+        `${FIND_SOURCE}import unittest\nunittest.main(module=None, argv=["", "discover", "-s", str(Path(__file__).parent)])\n`,
+      );
+      writeTest(PY_TEST.replace("unittest.main()", ""));
+      const run = plant(
+        [
+          [
+            "plant",
+            "def label(",
+            'raise ValueError("\\n" + "=" * 80 + "\\nERROR: disk is full")\n\n\ndef label(',
+          ],
+        ],
+        [],
+        { source: "value.py", test: "run_tests.py" },
+      );
+      expect([run.status, run.lines], run.error).toEqual(crashed);
+    });
+
+    python("and a failed test is still named below such a banner", () => {
+      const run = plant(
+        [["plant", LOGS, `${BANNER}\n    return number * 3`]],
+        [],
+        py,
+      );
+      expect([run.status, run.lines], run.error).toEqual([
+        0,
+        ["CAUGHT plant: test_double failed", "1 of 1 plants caught"],
+      ]);
+    });
+
+    python("and each of several runs names its own failed tests", () => {
+      writeTest(
+        `${PY_TEST.replace("unittest.main()", "")}class Label(unittest.TestCase):\n    def test_label(self):\n        self.assertEqual(double(1), 2)\n\n\n` +
+          'first = unittest.main(exit=False, argv=["", "Value"]).result\nsecond = unittest.main(exit=False, argv=["", "Label"]).result\nsys.exit(not (first.wasSuccessful() and second.wasSuccessful()))\n',
+      );
+      const run = plant([PY_TRIPLED], [], py);
+      expect([run.status, run.lines], run.error).toEqual([
+        0,
+        [
+          "CAUGHT triples: test_double, test_label failed",
+          "1 of 1 plants caught",
+        ],
+      ]);
+      // The first run can't load its file, which takes nothing from the second.
+      fs.writeFileSync(
+        path.join(root, "code/test_label.py"),
+        "import unittest\nfrom value import label\n\n\nclass Label(unittest.TestCase):\n    def test_label(self):\n        self.assertTrue(label(1))\n",
+      );
+      writeTest(
+        `${PY_TEST.replace("unittest.main()", "").replace("double(3), 6", 'value.label(3), "n=3"').replace("from value import double", "import value")}` +
+          'unittest.main(module=None, exit=False, argv=["", "test_label"])\nunittest.main(exit=False, argv=["", "Value"])\n',
+      );
+      const renamed = plant([["renames", "def label(", "def tag("]], [], py);
+      expect([renamed.status, renamed.lines], renamed.error).toEqual([
+        0,
+        ["CAUGHT renames: test_double failed", "1 of 1 plants caught"],
+      ]);
+    });
+  });
 });
 
 // Each of these tests copies Vitest's packages for several runs.

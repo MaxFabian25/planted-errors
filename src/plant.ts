@@ -77,13 +77,13 @@ Prints CAUGHT, CRASHED, MISSED, TIMED OUT, OUT OF MEMORY or NOT APPLIED for each
 passed. A CAUGHT line names the tests that failed. For \`bun test\`, those are its \`(fail) name\` lines, without the one it
 prints for a beforeAll or afterAll hook. For Vitest, they are the tests of TEST that it reports as failed to a reporter
 which the tool adds. That one and Vitest's default reporter replace those in your configuration. For a Python file, they
-are unittest's \`FAIL: name\` and \`ERROR: name\` headings when the run holds its \`Ran N tests\` line, without the one for a
-file that unittest can't load. For any other file, they are the lines that it prints as \`FAIL\`, two spaces and the
-check's name, which ends at the next two spaces, and what \`bun test\` or unittest names when the file runs one of them
-and passes on its output. A name that the unchanged copy also printed does not count. Check that those are the tests of
-the planted behaviour. A run that fails but names no failed test, as a plant that stops the file from loading does, or a
-\`bun test\` or Vitest run that ends before its summary, is CRASHED. That line gives the run's last line, or Vitest's
-first error outside a test, and the plant counts as not caught.
+are unittest's \`FAIL: name\` and \`ERROR: name\` headings when the run holds its \`Ran N tests\` line, as many as the
+verdict below that line counts, without the one for a file that unittest can't load. For any other file, they are the
+lines that it prints as \`FAIL\`, two spaces and the check's name, which ends at the next two spaces, and what \`bun test\`
+or unittest names when the file runs one of them and passes on its output. A name that the unchanged copy also printed
+does not count. Check that those are the tests of the planted behaviour. A run that fails but names no failed test, as a
+plant that stops the file from loading does, or a \`bun test\` or Vitest run that ends before its summary, is CRASHED.
+That line gives the run's last line, or Vitest's first error outside a test, and the plant counts as not caught.
 When a run ends, the tool ends the processes that the run left, except one in a process group of its own, such as one
 started with \`detached: true\`. On Windows it ends only TEST itself. Once a plant was caught, the unchanged copy runs
 again after the last plant. If it fails then, a failed test left something outside its copy or a test does not always
@@ -99,12 +99,14 @@ const BUN_RAN = /^Ran \d+ tests? across /m; // bun test's last line, missing whe
 const BUN_UNMATCHED = /^error: regex .* matched 0 tests\. Searched /m;
 // A failed check of a TEST that prints its own lines, such as "FAIL  totals match  expected 3, got 4"
 const FAILED_CHECK = /^FAIL {2}(\S.*?)(?: {2}|$)/gm;
-// unittest's heading of a failed test, below the line that it draws above each one. It gives a file that its search
-// can't load a heading too, as a _FailedTest of its own.
-const UNITTEST_FAILED =
-  /={70}\r?\n(?:FAIL|ERROR): (?!\S+ \(unittest\.loader\._FailedTest\b)(\S+)/gm;
-// How unittest ends a run: the number of tests that it started, an empty line and its verdict. Only its runs hold it.
-const UNITTEST_SUMMARY = /^Ran (\d+) tests? in .*\r?\n\r?\n(\w+)/gm;
+// unittest's heading of a failed test, below the line that it draws above each one. The code under test can print the
+// same. A file that unittest's search can't load gets a heading too, as a _FailedTest of its own.
+const UNITTEST_HEADING =
+  /={70}\r?\n(?:FAIL|ERROR): (\S+)( \(unittest\.loader\._FailedTest\b)?/gm;
+// How unittest ends a run: the number of tests that it started, an empty line and its verdict, such as
+// "FAILED (failures=1, errors=2, expected failures=1)". Only its runs hold it.
+const UNITTEST_SUMMARY = /^Ran (\d+) tests? in .*\r?\n\r?\n(\w+)(.*)/gm;
+const UNITTEST_COUNT = /[(,] ?(?:failures|errors)=(\d+)/g; // not the expected failures
 
 // What a run says about its tests.
 interface Results {
@@ -144,18 +146,39 @@ const lastLine = (output: string) =>
 const bunFailures = (output: string) =>
   matches(output, BUN_FAILED).filter((name) => !BUN_HOOK.test(name));
 
-const unittestRuns = (output: string) =>
-  [...output.matchAll(UNITTEST_SUMMARY)].map(([, tests, verdict]) => ({
-    ranNone: tests === "0",
-    failed: verdict === "FAILED",
-  }));
+// The verdict says how many tests failed, and the last headings above it name them.
+const unittestRuns = (output: string) => {
+  let from = 0;
+  return [...output.matchAll(UNITTEST_SUMMARY)].map((run) => {
+    const [, tests, verdict, counts = ""] = run;
+    const headings = [
+      ...output.slice(from, run.index).matchAll(UNITTEST_HEADING),
+    ];
+    from = run.index;
+    const names = headings.flatMap(([, name = "", unloaded]) =>
+      unloaded === undefined ? [name] : [],
+    );
+    const failures =
+      [...counts.matchAll(UNITTEST_COUNT)].reduce(
+        (sum, [, count]) => sum + Number(count),
+        0,
+      ) -
+      (headings.length - names.length);
+    return {
+      ranNone: tests === "0",
+      failed: verdict === "FAILED",
+      names: failures > 0 ? names.slice(-failures) : [],
+    };
+  });
+};
+
+const unittestFailures = (output: string) =>
+  unique(unittestRuns(output).flatMap(({ names }) => names));
 
 // The failed tests that a program of its own names: its own lines, and those of a bun test or unittest that it ran.
 const printedFailures = (output: string) =>
   unique([
-    ...(unittestRuns(output).length > 0
-      ? matches(output, UNITTEST_FAILED)
-      : []),
+    ...unittestFailures(output),
     ...(BUN_RAN.test(output) ? bunFailures(output) : []),
     ...matches(output, FAILED_CHECK),
   ]);
@@ -218,9 +241,7 @@ const python = (usesUnittest: boolean): Runner => ({
     return {
       passed: Option.contains(status, 0) && !failed,
       failed:
-        runs.length > 0
-          ? matches(output, UNITTEST_FAILED)
-          : printedFailures(output),
+        runs.length > 0 ? unittestFailures(output) : printedFailures(output),
       finished: true,
       // An error in setUpClass runs no test either. Python 3.12 and later exit 5 when no test ran.
       empty:
