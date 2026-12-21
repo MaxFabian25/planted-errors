@@ -16,7 +16,7 @@ concurrency:
 jobs:
   verify:
     name: Verify
-    uses: MaxFabian25/effect-config/.github/workflows/effect-verify.yml@ecd50727b3c2e88f953b17c6d33d52c7bd516593
+    uses: MaxFabian25/effect-config/.github/workflows/effect-verify.yml@935aff8a24bf9c8898d3a1ec89e0c02281446f81
     with:
       runs-on: ubuntu-latest
       timeout-minutes: 15
@@ -35,7 +35,7 @@ jobs:
       actions: read
       contents: write
       issues: write
-    uses: MaxFabian25/effect-config/.github/workflows/main-status.yml@ecd50727b3c2e88f953b17c6d33d52c7bd516593
+    uses: MaxFabian25/effect-config/.github/workflows/main-status.yml@935aff8a24bf9c8898d3a1ec89e0c02281446f81
     with:
       runs-on: ubuntu-latest
       results: ${{ toJSON(needs) }}
