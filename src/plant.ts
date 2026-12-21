@@ -405,6 +405,11 @@ const PlantTuple = Schema.Union([
   Schema.Tuple([Schema.String, Schema.String, Schema.String, Schema.String]),
 ]);
 
+const decodeJsonUnknown = Schema.decodeEffect(
+  Schema.fromJsonString(Schema.Unknown),
+  { onExcessProperty: "error" },
+);
+
 // The plants in a JSON file, or the reason it holds none.
 export const load = (file: string) =>
   Effect.gen(function* () {
@@ -413,11 +418,11 @@ export const load = (file: string) =>
       catch: (error) =>
         new PlantError({ message: `${file}: ${message(error)}` }),
     });
-    const parsed = yield* Effect.try({
-      try: (): unknown => JSON.parse(text),
-      catch: (error) =>
-        new PlantError({ message: `${file}: ${message(error)}` }),
-    });
+    const parsed = yield* decodeJsonUnknown(text).pipe(
+      Effect.mapError(
+        (error) => new PlantError({ message: `${file}: ${error.message}` }),
+      ),
+    );
     const decoded = yield* Schema.decodeUnknownEffect(
       Schema.NonEmptyArray(PlantTuple),
     )(parsed, { onExcessProperty: "error" }).pipe(
