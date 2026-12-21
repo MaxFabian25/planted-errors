@@ -16,32 +16,44 @@ import type { GroupMemory } from "./memory.ts";
 import { groupMemory } from "./memory.ts";
 import { runScript, splitLines, Stdio } from "./stdio.ts";
 
-export const USAGE = `Plant one defect at a time in a copy of a source file and run its test file on each copy.
+// What a program that holds this engine says in its own words.
+export interface Program {
+  // The command that starts it.
+  readonly command: string;
+  // What its users can do when the machine is busy, as one sentence.
+  readonly whenBusy: string;
+}
 
-Usage: planted-errors [--keep-git] [--lint-control=RULE] SOURCE TEST PLANTS_JSON [ROOT] [-- TEST_ARGUMENT...]
+const usage = ({
+  command,
+}: Program) => `Plant one defect at a time in a copy of a source file and run its test file on each copy.
+
+Usage: ${command} [--keep-git] [--lint-control=RULE] SOURCE TEST PLANTS_JSON [ROOT] [-- TEST_ARGUMENT...]
 
 PLANTS_JSON holds a list of [label, old, new] or [label, old, new, file]: each plant replaces the one place where \`old\`
 occurs in SOURCE (or in \`file\`, a path relative to ROOT) with \`new\`. ROOT is snapshotted once and cloned into an
 isolated copy for each run (using copy-on-write where supported, falling back to a full copy); it must hold SOURCE,
 TEST, every planted \`file\` and every file TEST reads, and defaults to SOURCE's folder. Symlinks that escape ROOT or
-the copy are rejected. Each copy leaves out every \`.git\` in ROOT, so a TEST that runs git in its copy fails there.
-With --keep-git the copies keep \`.git\`; a ROOT whose \`.git\` is a file, as in a linked worktree, then stops the
-run, because its copies would share the original's index and branches.
+the copy are rejected. Each copy leaves out every \`__pycache__\`, \`.venv\` and \`.git\` in ROOT, so a TEST that runs
+git in its copy fails there. With --keep-git the copies keep \`.git\`; a ROOT whose \`.git\` is a file, as in a linked
+worktree, then stops the run, because its copies would share the original's index and branches.
 TEST runs in the copy of the folder you are in, or of ROOT when you are outside it, so it finds the same bunfig.toml,
-.env and relative paths as your own runs. What TEST itself imports decides how it runs. A file that imports \`vitest\`,
-\`vite-plus/test\` or \`@effect/vitest\` runs under Vitest on Bun, as \`vp test run TEST\` when ROOT holds Vite+ and as
-\`vitest run TEST\` otherwise. A file that imports \`bun:test\`, or none of these, runs as \`bun test TEST\` when its name is
-\`*.test.*\`, \`*_test.*\`, \`*.spec.*\` or \`*_spec.*\`, and as \`bun TEST\` otherwise.
-TEST must import SOURCE by a relative path. NO_COLOR is set and FORCE_COLOR removed, so the output stays plain.
-VP_VERSION, which \`vp\` sets, is removed, because Oxlint ignores .oxlintrc.json when it is there. PWD and every other
-variable that holds one path under ROOT point into the copy. A value that Bun loads from .env stays as it is, so an
-absolute path there still names the original file.
+.env and relative paths as your own runs. A \`.py\` file runs as \`python3 -I -B TEST\`, with \`python\` on Windows, so a
+unittest file has to call \`unittest.main()\` itself. For any other file, what TEST itself imports decides how it runs. A
+file that imports \`vitest\`, \`vite-plus/test\` or \`@effect/vitest\` runs under Vitest on Bun, as \`vp test run TEST\` when
+ROOT holds Vite+ and as \`vitest run TEST\` otherwise. A file that imports \`bun:test\`, or none of these, runs as
+\`bun test TEST\` when its name is \`*.test.*\`, \`*_test.*\`, \`*.spec.*\` or \`*_spec.*\`, and as \`bun TEST\` otherwise.
+TEST must find SOURCE by a path relative to itself. NO_COLOR is set and FORCE_COLOR and PYTHON_COLORS are removed, so
+the output stays plain. VP_VERSION, which \`vp\` sets, is removed, because Oxlint ignores .oxlintrc.json when it is there.
+PWD and every other variable that holds one path under ROOT point into the copy. A value that Bun loads from .env stays
+as it is, so an absolute path there still names the original file.
 Everything after \`--\` is passed to TEST as its arguments. In each of them, \`{fresh}\` becomes the path of a folder that
 does not exist yet, a new one for each run, for a TEST that writes its results to a folder it must create itself. The
 folder goes when its run ends.
 
-The tool stops when \`bun test\` or Vitest runs no test on the unchanged copy. For a linter, use --lint-control=RULE.
-Include one extra plant labelled RULE. It must cause TEST to exit 1 and print exactly
+The tool stops when \`bun test\`, Vitest or unittest runs no test on the unchanged copy. When TEST prints nothing for that
+copy, the tool says so on stderr and goes on, because a file whose tests nothing starts is silent too.
+For a linter, use --lint-control=RULE. Include one extra plant labelled RULE. It must cause TEST to exit 1 and print exactly
 "FAIL  RULE  PATH" for that violation, where PATH is SOURCE relative to the folder TEST runs in,
 with forward slashes. The control is checked before scoring and excluded from the score.
 Lint runs put ROOT under a visible name in each isolated copy, preserving relative paths.
@@ -55,19 +67,25 @@ A planted mistake can make a test loop for ever. The tool stops a plant's run wh
 unchanged copy, though never before 2 minutes and always after 30 minutes, or when it holds 4 times as much memory,
 though never below 2 GB. It reads the memory five times a second, on macOS and Linux only. A process in a process group
 of its own isn't counted. The plant is TIMED OUT or OUT OF MEMORY, or CAUGHT when the run already named a failed
-test. With --lint-control a stopped plant is never CAUGHT, because the checker has to end by itself.
+test. With --lint-control a stopped plant is never CAUGHT, because the checker has to end by itself, and neither is one
+with a unittest file, because unittest names its failed tests only after the last one.
+
+Ctrl-C, a kill and a closed terminal stop the tool and TEST, and delete the copies. A closed terminal does so under
+\`nohup\` too, so use a job runner such as \`tmux\` for a long run. Ctrl-Z pauses the tool, and TEST runs on.
 
 Prints CAUGHT, CRASHED, MISSED, TIMED OUT, OUT OF MEMORY or NOT APPLIED for each plant, after the unchanged copy has
 passed. A CAUGHT line names the tests that failed. For \`bun test\`, those are its \`(fail) name\` lines, without the one it prints
 for a beforeAll or afterAll hook. For Vitest, they are the tests of TEST that it reports as failed to a reporter which the
-tool adds. That one and Vitest's default reporter replace those in your configuration. For any other file, they are the
-lines that it prints as \`FAIL\`, two spaces and the check's name, which ends at the next two spaces. A name that the
-unchanged copy also printed does not count. Check that those are the tests of the planted behaviour. A run that fails but
+tool adds. That one and Vitest's default reporter replace those in your configuration. For a Python file, they are
+unittest's \`FAIL: name\` and \`ERROR: name\` headings when the run holds its \`Ran N tests\` line. For any other file, they
+are the lines that it prints as \`FAIL\`, two spaces and the check's name, which ends at the next two spaces, and what
+\`bun test\` or unittest names when the file runs one of them and passes on its output. A name that the unchanged copy also
+printed does not count. Check that those are the tests of the planted behaviour. A run that fails but
 names no failed test, as a plant that stops the file from loading does, or a \`bun test\` or Vitest run that ends before its
 summary, is CRASHED. That line gives the run's last line, or Vitest's first error outside a test, and the plant counts as
 not caught.
 When a run ends, the tool ends the processes that the run left, except one in a process group of its own, such as one
-started with \`detached: true\`. Once a plant was caught, the unchanged copy runs again after the last plant. If it fails
+started with \`detached: true\`. On Windows it ends only TEST itself. Once a plant was caught, the unchanged copy runs again after the last plant. If it fails
 then, a failed test left something outside its copy or a test does not always pass, so a CAUGHT line can be wrong and
 the tool prints no score.
 Exits 0 when every plant was caught, 1 when one was not, and 2, with the reason on stderr, when the unchanged
@@ -81,9 +99,14 @@ const BUN_RAN = /^Ran \d+ tests? across /m; // bun test's last line, missing whe
 const BUN_UNMATCHED = /^error: regex .* matched 0 tests\. Searched /m;
 // A failed check of a TEST that prints its own lines, such as "FAIL  totals match  expected 3, got 4"
 const FAILED_CHECK = /^FAIL {2}(\S.*?)(?: {2}|$)/gm;
+const UNITTEST_FAILED = /^(?:FAIL|ERROR): (\S+)/gm; // unittest's heading of a failed test
+const UNITTEST_RAN = /^Ran \d+ tests? in /m; // unittest's last line but one, which only its runs hold
+const UNITTEST_RAN_NONE = /^Ran 0 tests? in /m;
+const UNITTEST_NOT_OK = /^FAILED\b/m; // unittest's last line when a test or a setup failed
 
 // What a run says about its tests.
 interface Results {
+  readonly passed: boolean;
   readonly failed: ReadonlyArray<string>;
   // False when the code ended the run before its summary.
   readonly finished: boolean;
@@ -96,6 +119,8 @@ interface Results {
 // The one place that knows how to start a kind of TEST and how to read its result.
 interface Runner {
   readonly name: string;
+  // Whether it names failed tests only after the last test, so that such a line in a stopped run comes from the code.
+  readonly namesAtEnd: boolean;
   // The command that runs TEST, as a path from the run's folder. A runner can write its own report to `report`.
   readonly command: (run: {
     readonly copy: string;
@@ -114,16 +139,27 @@ const matches = (text: string, pattern: RegExp) =>
 const lastLine = (output: string) =>
   (splitLines(output.trim()).at(-1) ?? "no output").trim();
 
+const bunFailures = (output: string) =>
+  matches(output, BUN_FAILED).filter((name) => !BUN_HOOK.test(name));
+
+// The failed tests that a program of its own names: its own lines, and those of a bun test or unittest that it ran.
+const printedFailures = (output: string) =>
+  unique([
+    ...(UNITTEST_RAN.test(output) ? matches(output, UNITTEST_FAILED) : []),
+    ...(BUN_RAN.test(output) ? bunFailures(output) : []),
+    ...matches(output, FAILED_CHECK),
+  ]);
+
 const bunTest: Runner = {
   name: "bun test",
+  namesAtEnd: false,
   command: ({ test }) => [process.execPath, "test", test],
   read: ({ output, status }) => {
     const finished = BUN_RAN.test(output);
     const passes = [...output.matchAll(BUN_PASSED)].at(-1)?.[1];
     return {
-      failed: matches(output, BUN_FAILED).filter(
-        (name) => !BUN_HOOK.test(name),
-      ),
+      passed: Option.contains(status, 0),
+      failed: bunFailures(output),
       finished,
       // It also exits 0 when every test is skipped or when the code under test exits while it loads.
       empty: Option.contains(status, 0)
@@ -137,14 +173,52 @@ const bunTest: Runner = {
 // A TEST that is a program of its own and prints its own lines.
 const script: Runner = {
   name: "the script",
+  namesAtEnd: false,
   command: ({ test }) => [process.execPath, test],
-  read: ({ output }) => ({
-    failed: matches(output, FAILED_CHECK),
+  read: ({ output, status }) => ({
+    passed: Option.contains(status, 0),
+    failed: printedFailures(output),
     finished: true,
     empty: false,
     last: lastLine(output),
   }),
 };
+
+// A Python file, which runs its own unittest tests or prints its own lines. Its output says which, because a file can
+// import unittest for its mocks alone.
+const python = (usesUnittest: boolean): Runner => ({
+  name: "Python",
+  namesAtEnd: usesUnittest,
+  command: ({ test }) => {
+    const [first, second] =
+      process.platform === "win32"
+        ? ["python", "python3"]
+        : ["python3", "python"];
+    const program = Bun.which(first) ?? Bun.which(second);
+    if (program === null) {
+      throw new Error("no python3 or python on PATH runs the test");
+    }
+    return [program, "-I", "-B", test];
+  },
+  read: ({ output, status }) => {
+    const ranNone = UNITTEST_RAN_NONE.test(output);
+    // An error in setUpClass runs no test either. A file can hide it with `unittest.main(exit=False)`, which exits 0.
+    const setupFailed = ranNone && UNITTEST_NOT_OK.test(output);
+    return {
+      passed: Option.contains(status, 0) && !setupFailed,
+      failed: UNITTEST_RAN.test(output)
+        ? matches(output, UNITTEST_FAILED)
+        : printedFailures(output),
+      finished: true,
+      // Python 3.12 and later exit 5 when no test ran.
+      empty:
+        ranNone &&
+        !setupFailed &&
+        (Option.contains(status, 0) || Option.contains(status, 5)),
+      last: lastLine(output),
+    };
+  },
+});
 
 // The reporter that Vitest loads beside its own. It adds a line to the report when a test of TEST ends and one when the
 // run ends, so that a run that the tool stops has still named the tests that failed before. Vitest takes TEST as a part
@@ -180,6 +254,7 @@ const VITEST_PROGRAMS = [
 // `program` is a path from ROOT.
 const vitest = (program: string, args: ReadonlyArray<string>): Runner => ({
   name: "Vitest",
+  namesAtEnd: false,
   command: ({ copy, folder, test, report }) => {
     const reporter = `${report}.mjs`;
     fs.writeFileSync(reporter, vitestReporter(path.join(folder, test), report));
@@ -201,6 +276,7 @@ const vitest = (program: string, args: ReadonlyArray<string>): Runner => ({
       lines.filter(([state]) => state === wanted).map(([, text]) => text);
     const end = named("end").at(-1);
     return {
+      passed: Option.contains(status, 0),
       failed: unique(named("failed")),
       finished: end !== undefined,
       empty:
@@ -231,6 +307,11 @@ const importsOf = (test: string) => {
 // The runner for TEST, or none when it needs Vitest and ROOT doesn't hold it. `bun test` can run a file that imports
 // Vitest, so one that imports `bun:test` as well stays there.
 const runnerOf = (test: string, root: string): Option.Option<Runner> => {
+  if (test.endsWith(".py")) {
+    return Option.some(
+      python(/\bunittest\b/.test(fs.readFileSync(test, "utf8"))),
+    );
+  }
   const imports = importsOf(test);
   if (
     imports.includes("bun:test") ||
@@ -266,6 +347,8 @@ const TAIL = 40; // lines of a failed unchanged run that stderr shows
 const NAMED = 3; // failed tests a CAUGHT line names
 const KEEP_GIT = "--keep-git"; // before `--`, keeps .git in each copy
 const LINT_CONTROL = "--lint-control=";
+// What each copy leaves out. A .venv links to a Python outside ROOT, and bytecode in __pycache__ could hide a plant.
+const LEFT_OUT = [".git", ".venv", "__pycache__"];
 
 export class PlantError extends Schema.TaggedError<
   PlantError,
@@ -352,13 +435,13 @@ export const estimate = (
 export const overload = (
   load: Option.Option<number>,
   cpus: Option.Option<number>,
+  whenBusy: string,
 ) =>
   Option.flatMap(Option.all([load, cpus]), ([value, count]) =>
     value <= count
       ? Option.none()
       : Option.some(
-          `The 1-minute load is ${fixed1(value)} on ${String(count)} CPUs, so each plant runs slowly and slows the other work here. ` +
-            "Wait for the other work, or run this on another machine.",
+          `The 1-minute load is ${fixed1(value)} on ${String(count)} CPUs, so each plant runs slowly and slows the other work here. ${whenBusy}`,
         ),
   );
 
@@ -588,6 +671,7 @@ const testEnvironment = (
     NO_COLOR: "1",
   };
   delete result["FORCE_COLOR"];
+  delete result["PYTHON_COLORS"];
   delete result["VP_VERSION"];
   return result;
 };
@@ -659,7 +743,7 @@ const run = (
           ...runner.command({
             copy,
             folder: cwd,
-            test: `./${path.relative(folder, test)}`,
+            test: `./${path.relative(folder, test).split(path.sep).join("/")}`,
             report,
           }),
           ...testArguments.map((argument) => argument.replaceAll(FRESH, fresh)),
@@ -674,7 +758,8 @@ const run = (
             stdout: fd,
             stderr: fd,
             // A process group of its own, so that Ctrl-C reaches only the tool and `stop` can end all that TEST started.
-            detached: true,
+            // Windows has no process groups.
+            detached: process.platform !== "win32",
           });
         } finally {
           fs.closeSync(fd);
@@ -823,7 +908,7 @@ const lowerPriority = () => {
   }
 };
 
-export const main = (argv: ReadonlyArray<string>) =>
+export const main = (argv: ReadonlyArray<string>, program: Program) =>
   Effect.gen(function* () {
     const stdio = yield* Stdio;
     const machine = yield* Machine;
@@ -838,13 +923,15 @@ export const main = (argv: ReadonlyArray<string>) =>
     const positional = before.filter(
       (argument) => argument !== KEEP_GIT && !argument.startsWith(LINT_CONTROL),
     );
-    const leftOut = new Set(keepGit ? [] : [".git"]);
+    const leftOut = new Set(
+      LEFT_OUT.filter((name) => !(keepGit && name === ".git")),
+    );
     if (
       (positional.length !== 3 && positional.length !== 4) ||
       flags.length > 1 ||
       (rule !== undefined && !/^\S+$/.test(rule))
     ) {
-      yield* stdio.err(`${USAGE}\n`);
+      yield* stdio.err(`${usage(program)}\n`);
       return 2;
     }
     const [
@@ -917,7 +1004,11 @@ export const main = (argv: ReadonlyArray<string>) =>
       resolvedPlants.push({ ...plant, targetFile: real });
     }
     lowerPriority();
-    const warning = overload(machine.loadAverage(), machine.cpuCount());
+    const warning = overload(
+      machine.loadAverage(),
+      machine.cpuCount(),
+      program.whenBusy,
+    );
     if (Option.isSome(warning)) {
       yield* stdio.err(`${warning.value}\n`);
     }
@@ -989,11 +1080,17 @@ export const main = (argv: ReadonlyArray<string>) =>
         );
         return 2;
       }
-      if (!Option.contains(result.status, 0)) {
+      if (!baseline.passed) {
         yield* stdio.err(
           `the unchanged copy fails, so a failing plant would prove nothing. Its run ${ending(result)}\n`,
         );
         return 2;
+      }
+      if (result.output.trim() === "" && rule === undefined) {
+        yield* stdio.err(
+          `${test} printed nothing for the unchanged copy. That is fine if it prints only what fails. ` +
+            "But a file whose tests nothing starts is silent too, such as a pytest file or a unittest file without unittest.main(). Then no plant can be caught.\n",
+        );
       }
       const plantLimits = {
         seconds: Math.min(
@@ -1010,6 +1107,8 @@ export const main = (argv: ReadonlyArray<string>) =>
       const newlyFailed = ({ failed }: Results) =>
         failed.filter((name) => !printed.has(name));
       const scored = resolvedPlants.filter((plant) => plant.label !== rule);
+      // A linter's run has to end by itself, because its exit status says whether it worked.
+      const stoppedCanBeCaught = rule === undefined && !runner.namesAtEnd;
       const relativeTarget = (file: string) =>
         path.relative(folder, file).split(path.sep).join("/");
       if (rule !== undefined) {
@@ -1110,15 +1209,14 @@ export const main = (argv: ReadonlyArray<string>) =>
         let results = runner.read(planted.success);
         if (Option.isSome(stopped)) {
           const { verdict, reason } = stopped.value;
-          // A linter's run has to end by itself, because its exit status says whether it worked.
-          const names = rule === undefined ? newlyFailed(results) : [];
+          const names = stoppedCanBeCaught ? newlyFailed(results) : [];
           caught += names.length > 0 ? 1 : 0;
           yield* stdio.out(
             names.length > 0
               ? `${caughtLine(label, names)}, and the run was stopped because it ${reason}\n`
-              : `${verdict} ${label}: the run ${reason}${rule === undefined ? " and no test had failed" : ""}, so it doesn't count as caught\n`,
+              : `${verdict} ${label}: the run ${reason}${stoppedCanBeCaught ? " and no test had failed" : ""}, so it doesn't count as caught\n`,
           );
-        } else if (Option.contains(status, 0) && results.finished) {
+        } else if (results.passed && results.finished) {
           yield* stdio.out(`MISSED ${label}\n`);
         } else {
           if (rule !== undefined) {
@@ -1150,7 +1248,8 @@ export const main = (argv: ReadonlyArray<string>) =>
       if (caught > 0) {
         // Runs share what is outside their copies, so a failed test can make the next one fail too.
         const again = yield* runCopy(Option.none(), unchangedLimits);
-        if (!Option.contains(again.status, 0) || runner.read(again).empty) {
+        const { passed, empty } = runner.read(again);
+        if (!passed || empty) {
           yield* stdio.err(
             "the unchanged copy passed before the first plant and fails after the last, so a CAUGHT line can be wrong. " +
               "A failed test left something outside its copy, such as a row in a database or a running server, or a test doesn't always pass. " +
@@ -1175,7 +1274,17 @@ export const main = (argv: ReadonlyArray<string>) =>
     );
   });
 
+// Runs the engine on this process's arguments as `program`, and exits with its status.
+export const runProgram = (program: Program) => {
+  runScript(
+    // oxlint-disable-next-line effecttsgo/strict-effect-provide -- this is the program's entry point
+    main(process.argv.slice(2), program).pipe(Effect.provide(Machine.layer)),
+  );
+};
+
 if (import.meta.main) {
-  // oxlint-disable-next-line effecttsgo/strict-effect-provide -- this is the program's entry point
-  runScript(main(process.argv.slice(2)).pipe(Effect.provide(Machine.layer)));
+  runProgram({
+    command: "planted-errors",
+    whenBusy: "Wait for the other work, or run this on another machine.",
+  });
 }

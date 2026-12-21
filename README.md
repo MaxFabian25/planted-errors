@@ -1,6 +1,6 @@
 # planted-errors
 
-Put one deliberate mistake at a time in a copy of your code, run a test file on each copy, and see which mistakes your tests miss. The tool is written in [Effect](https://effect.website) and runs your tests with `bun test` or [Vitest](https://vitest.dev).
+Put one deliberate mistake at a time in a copy of your code, run a test file on each copy, and see which mistakes your tests miss. The tool is written in [Effect](https://effect.website) and runs your tests with `bun test`, [Vitest](https://vitest.dev) or Python's [unittest](https://docs.python.org/3/library/unittest.html).
 
 ## Example
 
@@ -58,7 +58,7 @@ test("cancels a slow request", async () => {
 
 ## Install
 
-You need [Bun](https://bun.sh) 1.4.5 or later. Test files for Vitest also need Vitest 4 or later in your project, or [Vite+](https://viteplus.dev), which contains it. The tool is tested with Vitest 5.1.2 and Vite+ 1.11.1.
+You need [Bun](https://bun.sh) 1.4.5 or later. Test files for Vitest also need Vitest 4 or later in your project, or [Vite+](https://viteplus.dev), which contains it. The tool is tested with Vitest 5.1.2 and Vite+ 1.11.1. Python test files need `python3` on your `PATH`, or `python` on Windows.
 
 ```bash
 bun add --dev planted-errors
@@ -80,15 +80,25 @@ Run `planted-errors` without arguments to print the full reference.
 
 ### Supported test files
 
-The modules that the test file itself imports decide how it runs:
+A file's name and the modules that it imports itself decide how it runs:
 
-| `TEST`                                                      | Command                                                                              | Failed tests are read from           |
-| ----------------------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------ |
-| imports `vitest`, `vite-plus/test` or `@effect/vitest`      | `vp test run TEST` when `ROOT` holds Vite+, otherwise `vitest run TEST`, both on Bun | a Vitest reporter that the tool adds |
-| any other `*.test.*`, `*_test.*`, `*.spec.*`, or `*_spec.*` | `bun test TEST`                                                                      | Bun's `(fail)` lines                 |
-| any other file                                              | `bun TEST`                                                                           | lines that read `FAIL  the name`     |
+| `TEST`                                                      | Command                                                                              | Failed tests are read from                                                                     |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| `*.py`                                                      | `python3 -I -B TEST`, with `python` on Windows                                       | unittest's `FAIL: name` and `ERROR: name` headings, otherwise lines that read `FAIL  the name` |
+| imports `vitest`, `vite-plus/test` or `@effect/vitest`      | `vp test run TEST` when `ROOT` holds Vite+, otherwise `vitest run TEST`, both on Bun | a Vitest reporter that the tool adds                                                           |
+| any other `*.test.*`, `*_test.*`, `*.spec.*`, or `*_spec.*` | `bun test TEST`                                                                      | Bun's `(fail)` lines                                                                           |
+| any other file                                              | `bun TEST`                                                                           | lines that read `FAIL  the name`                                                               |
 
 A file that imports `bun:test` never runs under Vitest.
+
+A unittest file has to end with `unittest.main()`, because the tool runs the file itself. `-I` keeps the file's own folder off Python's path, so the file has to add it before it imports your code:
+
+```python
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+```
 
 ### Results
 
@@ -112,7 +122,9 @@ The exit code is 0 when every mistake was caught and 1 when one wasn't. It is 2 
 - You write each mistake yourself. To generate them across a whole codebase, use a mutation-testing tool such as [StrykerJS](https://stryker-mutator.io).
 - Vitest uses your configuration, except that the tool replaces its reporters. The copies hold your `node_modules` with Vitest's caches, so a run doesn't change the originals.
 - Vitest loads a file whose import names an export that is missing. A mistake that removes an export is then `CAUGHT` by the tests that use it, while `bun test` can't load the file and the mistake is `CRASHED`. Vitest also turns `process.exit` inside a test into a failed test, so that mistake is `CAUGHT` too.
-- The copies leave out `.git`. Use `--keep-git` when a test needs the repository's history.
+- The copies leave out `.git`, `.venv` and `__pycache__`. Use `--keep-git` when a test needs the repository's history.
+- The tool doesn't run pytest, and a Python test runs without the packages of a virtual environment in `ROOT`.
+- unittest names its failed tests only after the last one, so a Python mistake that makes a test loop is `TIMED OUT` even when an earlier test failed.
 - The copies hold your other files, `.env` included. They're in your temporary folder, and the tool deletes them when it ends or you press Ctrl-C.
 - A test changes only its copy when it writes inside `ROOT` through a relative path or a variable such as `PWD`. A test that writes to an absolute path from your code, your tests or `.env` changes the original file, and so does one that uses a URL such as `file:/...`.
 - Every run shares what is outside `ROOT`, such as a database. If a test fails before it cleans up there, what it leaves can make the next result wrong. The last run of the unchanged copy notices this only when the leftovers make a test fail.
@@ -121,7 +133,7 @@ The exit code is 0 when every mistake was caught and 1 when one wasn't. It is 2 
 - A stopped run has no exit code, so the tool judges a `bun test` run by its printed lines alone. A passing test that prints a line such as `(fail) my text`, which the unchanged copy doesn't print, then looks like a failed test.
 - Vitest reports a failed test a moment after it ends. When a mistake fails one test and makes the next one loop without a pause, that report never comes, and the mistake is `TIMED OUT` instead of `CAUGHT`.
 - A loop that JavaScript ends by itself with an error, such as a string that grows too long, can be `CAUGHT` in one run and `OUT OF MEMORY` in the next. It depends on which limit it reaches first.
-- The tool hasn't been tested on Windows, and it doesn't limit memory there.
+- On Windows, the tool doesn't limit memory, and it ends only the test itself when it stops a run. A program that the test started runs on.
 
 ## Licence
 

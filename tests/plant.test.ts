@@ -131,7 +131,8 @@ const plantWith = async (
     Machine.of({
       loadAverage: () => Option.some(0.5),
       cpuCount: () => Option.some(4),
-      groupMemory: groupMemory(),
+      // Windows has no reader, and a test of its own covers what the tool says then.
+      groupMemory: Option.orElseSome(groupMemory(), () => () => 0),
       limitSeconds: 1800,
       floorSeconds: 120,
       floorBytes: 2e9,
@@ -140,13 +141,16 @@ const plantWith = async (
     }),
   );
   const status = await Effect.runPromise(
-    main([
-      ...(options.flags ?? []),
-      path.join(root, "code", options.source ?? "value.ts"),
-      path.join(root, "code", options.test ?? "value.test.ts"),
-      file,
-      ...(options.root === undefined ? [] : [options.root]),
-    ]).pipe(Effect.provide(Layer.merge(layer, stdio.layer))),
+    main(
+      [
+        ...(options.flags ?? []),
+        path.join(root, "code", options.source ?? "value.ts"),
+        path.join(root, "code", options.test ?? "value.test.ts"),
+        file,
+        ...(options.root === undefined ? [] : [options.root]),
+      ],
+      { command: "bun other.mjs", whenBusy: "Ask the other program." },
+    ).pipe(Effect.provide(Layer.merge(layer, stdio.layer))),
   );
   return { status, lines: splitLines(stdio.text()) };
 };
@@ -161,9 +165,15 @@ const toolOn = (plants: unknown) => [
   writePlants(plants),
 ];
 
-// Code that starts another program, writes both process numbers to a file and then hangs.
-const hang = (file: string) =>
-  `await Bun.write(${JSON.stringify(file)}, \`\${process.pid} \${Bun.spawn(["sleep", "120"]).pid}.\`);\nawait Bun.sleep(120_000);\n`;
+// Code that starts another program, writes both process numbers to a file and then hangs. On Windows, where the tool ends
+// only TEST itself, it starts none.
+const hang = (file: string) => {
+  const child =
+    process.platform === "win32"
+      ? "process.pid"
+      : 'Bun.spawn(["sleep", "120"]).pid';
+  return `await Bun.write(${JSON.stringify(file)}, \`\${process.pid} \${${child}}.\`);\nawait Bun.sleep(120_000);\n`;
+};
 
 const hanging = (file: string) =>
   TEST.replace('test("doubles", () =>', 'test("doubles", async () =>').replace(
@@ -706,6 +716,26 @@ describe("the folder and variables a test gets", () => {
   });
 
   unix(
+    "a run that is stopped while it copies the project leaves nothing behind",
+    async () => {
+      const tmp = path.join(base, "tmp");
+      fs.mkdirSync(tmp);
+      for (let index = 0; index < 2000; index += 1) {
+        fs.writeFileSync(path.join(root, "code", `${String(index)}.txt`), "");
+      }
+      const tool = Bun.spawn(toolOn([TRIPLED]), {
+        env: { ...process.env, TMPDIR: tmp },
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      while (fs.readdirSync(tmp).length === 0) await Bun.sleep(1);
+      tool.kill("SIGINT");
+      expect(await tool.exited).toBe(130);
+      expect(fs.readdirSync(tmp)).toEqual([]);
+    },
+  );
+
+  unix(
     "two quick presses of Ctrl-C in a terminal delete the copies and print no result",
     async () => {
       const tmp = path.join(base, "tmp");
@@ -991,8 +1021,16 @@ describe("plant with scripts and Effect code", () => {
         "--help",
       ]);
       expect(done.exitCode).toBe(2);
-      expect(done.stderr.toString()).toContain("Usage: planted-errors");
+      expect(done.stderr.toString()).toContain("Usage: planted-errors [");
     }
+  });
+
+  test("a program that holds the engine shows its own command in the usage", async () => {
+    const run = await plantWith([TRIPLED], {}, { flags: ["one", "too many"] });
+    expect(run.status).toBe(2);
+    expect(run.lines).toContain(
+      "Usage: bun other.mjs [--keep-git] [--lint-control=RULE] SOURCE TEST PLANTS_JSON [ROOT] [-- TEST_ARGUMENT...]",
+    );
   });
 
   test("a source that is not UTF-8 or a root that cannot be copied stops with the reason", () => {
@@ -1059,8 +1097,9 @@ describe("plant with scripts and Effect code", () => {
       0,
       ["CAUGHT triples: doubles failed", "1 of 1 plants caught"],
     ]);
-    expect(busy.lines[0]).toContain("The 1-minute load is 23.5 on 22 CPUs");
-    expect(busy.lines[0]).toContain("another machine");
+    expect(busy.lines[0]).toMatch(
+      /^The 1-minute load is 23\.5 on 22 CPUs, .*\. Ask the other program\.$/,
+    );
     expect(busy.lines[1]).toMatch(/^The unchanged copy took /);
     for (const machine of [
       { loadAverage: () => Option.some(22), cpuCount: () => Option.some(22) },
@@ -1151,6 +1190,31 @@ test("answers", () => new Promise<void>((done) => { if (double(3) === 6) done();
       1,
       [
         "TIMED OUT triples: the run took more than 3 s and no test had failed, so it doesn't count as caught",
+        "0 of 1 plants caught",
+      ],
+    ]);
+  });
+
+  test("a log line of the code is no failed test when the limit stops the run", async () => {
+    fs.writeFileSync(
+      path.join(root, "code/check.ts"),
+      'import { double } from "./value.ts";\nconsole.log(double(3) === 6 ? "PASS  doubles" : "FAIL  doubles");\n',
+    );
+    const run = await plantWith(
+      [
+        [
+          "retries for ever",
+          "n * 2;\n",
+          'n * 2;\nconsole.log("ERROR: failed, retrying");\nfor (;;) {}\n',
+        ],
+      ],
+      { limitSeconds: 2 },
+      { test: "check.ts" },
+    );
+    expect([run.status, run.lines.slice(1)]).toEqual([
+      1,
+      [
+        "TIMED OUT retries for ever: the run took more than 2 s and no test had failed, so it doesn't count as caught",
         "0 of 1 plants caught",
       ],
     ]);
@@ -1278,6 +1342,325 @@ test("answers", () => new Promise<void>((done) => { if (double(3) === 6) done();
     expect(Math.abs((allWall ?? 0) - 3 * (wall ?? 0))).toBeLessThan(0.05);
     expect(Math.abs((allCpu ?? 0) - 3 * (cpu ?? 0))).toBeLessThan(0.05);
   });
+});
+
+describe("a Python test file", () => {
+  const PYTHON = Bun.which(process.platform === "win32" ? "python" : "python3");
+  // CI has Python, so a test that is skipped there would hide a broken runner.
+  const python =
+    PYTHON === null && process.env["CI"] === undefined ? test.skip : test;
+  const PY_SOURCE =
+    'def double(number):\n    return number * 2\n\n\ndef label(number):\n    return f"n={number}"\n';
+  const FIND_SOURCE =
+    "from pathlib import Path\nimport sys\nsys.path.insert(0, str(Path(__file__).parent))\n";
+  const UNITTEST_CLASS =
+    "import unittest\nfrom value import double\n\n\nclass Value(unittest.TestCase):\n" +
+    "    def test_double(self):\n        self.assertEqual(double(3), 6)\n\n\n";
+  const PY_TEST = `${FIND_SOURCE}${UNITTEST_CLASS}unittest.main()\n`;
+  const PY_CHECKS =
+    `${FIND_SOURCE}from value import double, label\n\nevidence = Path(sys.argv[1])\nevidence.mkdir()\n` +
+    'print("ERROR: the fixture was slow to answer")  # a line of its own, not a failed test\n' +
+    'checks = [("doubles a number", double(3) == 6, f"got {double(3)}"), ("labels", label(1) == "n=1", ""),\n' +
+    '          ("takes its second argument", sys.argv[2:] == ["--strict"], str(sys.argv[2:])),\n' +
+    '          ("its folder is outside the copy", not evidence.resolve().is_relative_to(Path.cwd()), "")]\n' +
+    "for name, passed, detail in checks:\n" +
+    '    print(f"{\'PASS\' if passed else \'FAIL\'}  {name}" + ("" if passed else f"  {detail}"))\n' +
+    "sys.exit(not all(passed for _, passed, _ in checks))\n";
+  const PY_TRIPLED = ["triples", "number * 2", "number * 3"];
+  const py = { source: "value.py", test: "test_value.py" };
+  const empty = "No tests ran: ";
+  const silent = "test_value.py printed nothing for the unchanged copy.";
+  const caught = [
+    0,
+    ["CAUGHT triples: test_double failed", "1 of 1 plants caught"],
+  ];
+  const writeTest = (text: string) => {
+    fs.writeFileSync(path.join(root, "code/test_value.py"), text);
+  };
+
+  beforeEach(() => {
+    fs.writeFileSync(path.join(root, "code/value.py"), PY_SOURCE);
+    writeTest(PY_TEST);
+  });
+
+  python(
+    "unittest's failures and errors are caught, and a file that doesn't load is crashed",
+    () => {
+      const run = plant(
+        [
+          PY_TRIPLED,
+          ["raises", "return number * 2", "raise ValueError(number)"],
+          ["relabels", "n={number}", "N={number}"],
+          ["breaks the syntax", "def double(number):", "def double(number:"],
+          ["absent", "number * 4", "x"],
+        ],
+        [],
+        py,
+      );
+      expect([run.status, run.lines], run.error).toEqual([
+        1,
+        [
+          "CAUGHT triples: test_double failed",
+          "CAUGHT raises: test_double failed",
+          "MISSED relabels",
+          expect.stringMatching(
+            /^CRASHED breaks the syntax: no test failed, the run ended with: SyntaxError: /,
+          ),
+          "NOT APPLIED absent: the text to replace occurs 0 times",
+          "2 of 5 plants caught",
+        ],
+      ]);
+      expect(fs.readFileSync(path.join(root, "code/value.py"), "utf8")).toBe(
+        PY_SOURCE,
+      );
+      const rooted = plant([PY_TRIPLED], [root], py);
+      expect([rooted.status, rooted.lines], rooted.error).toEqual(caught);
+    },
+  );
+
+  python("an empty unittest selection stops before scoring", () => {
+    const run = plant([PY_TRIPLED], ["--", "-k", "unmatched"], py);
+    expect([run.status, run.lines]).toEqual([2, []]);
+    expect(run.error).toContain(empty);
+    const selected = plant([PY_TRIPLED], ["--", "-k", "double"], py);
+    expect([selected.status, selected.lines], selected.error).toEqual(caught);
+  });
+
+  for (const [label, main] of [
+    ["native exit", "unittest.main()"],
+    ["exit 5", "unittest.main(exit=False)\nsys.exit(5)"],
+    ["exit disabled", "unittest.main(exit=False)"],
+  ] as const) {
+    python(
+      `a unittest setup error keeps its traceback at zero tests (${label})`,
+      () => {
+        writeTest(
+          PY_TEST.replace(
+            "    def test_double",
+            '    @classmethod\n    def setUpClass(cls):\n        raise RuntimeError("fixture could not start")\n\n    def test_double',
+          ).replace("unittest.main()", main),
+        );
+        const run = plant([PY_TRIPLED], [], py);
+        expect([run.status, run.lines]).toEqual([2, []]);
+        expect(run.error).toContain("RuntimeError: fixture could not start");
+        expect(run.error).not.toContain(empty);
+      },
+    );
+  }
+
+  python("a failing unchanged copy shows unittest's traceback", () => {
+    fs.writeFileSync(
+      path.join(root, "code/value.py"),
+      PY_SOURCE.replace("* 2", "* 5"),
+    );
+    const run = plant([["triples", "number * 5", "number * 3"]], [], py);
+    expect([run.status, run.lines]).toEqual([2, []]);
+    expect(run.error).toContain("exited 1 and ended with:");
+    expect(run.error).toContain("AssertionError: 15 != 6");
+  });
+
+  python(
+    "a unittest run names only its failed tests, not what they print",
+    () => {
+      writeTest(
+        PY_TEST.replace(
+          "        self.assert",
+          '        if double(3) != 6: print("FAIL  printed by the test")\n        self.assert',
+        ),
+      );
+      const run = plant([PY_TRIPLED], [], py);
+      expect([run.status, run.lines], run.error).toEqual(caught);
+    },
+  );
+
+  python("a session that forces colour still gets plain headings", () => {
+    writeTest(
+      `import subprocess\n${PY_TEST.replace(
+        "        self.assert",
+        '        child = subprocess.run([sys.executable, "-c", "1/0"], capture_output=True, text=True)\n' +
+          '        self.assertNotIn("\\x1b[", child.stderr)\n        self.assert',
+      )}`,
+    );
+    const env = { FORCE_COLOR: "1", PYTHON_COLORS: "1" };
+    const run = plant([PY_TRIPLED], [], { ...py, env });
+    expect([run.status, run.lines], run.error).toEqual(caught);
+  });
+
+  python(
+    "a file beside TEST doesn't replace one of Python's own modules",
+    () => {
+      fs.writeFileSync(
+        path.join(root, "code/random.py"),
+        'raise RuntimeError("the wrong module")\n',
+      );
+      writeTest(`import random\n${PY_TEST}`);
+      const run = plant([PY_TRIPLED], [root], { ...py, cwd: root });
+      expect([run.status, run.lines], run.error).toEqual(caught);
+    },
+  );
+
+  python(
+    "a copy holds no bytecode that could hide a plant, and no .venv",
+    () => {
+      // Python uses such a file without a look at the source it came from.
+      const compiled = Bun.spawnSync([
+        PYTHON ?? "",
+        "-c",
+        "import py_compile, sys; py_compile.compile(sys.argv[1], invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)",
+        path.join(root, "code/value.py"),
+      ]);
+      expect(compiled.exitCode, compiled.stderr.toString()).toBe(0);
+      expect(fs.existsSync(path.join(root, "code/__pycache__"))).toBe(true);
+      fs.mkdirSync(path.join(root, "code/.venv/bin"), { recursive: true });
+      if (process.platform !== "win32") {
+        // An absolute link, which would stop the run.
+        fs.symlinkSync(PYTHON ?? "", path.join(root, "code/.venv/bin/python"));
+      }
+      writeTest(
+        PY_TEST.replace(
+          "        self.assert",
+          '        here = Path(__file__).parent\n        self.assertEqual([(here / ".venv").exists(), (here / "__pycache__").exists()], [False, False])\n        self.assert',
+        ),
+      );
+      const run = plant([PY_TRIPLED], [], py);
+      expect([run.status, run.lines], run.error).toEqual(caught);
+    },
+  );
+
+  python(
+    "a script of its own making gets the arguments and is caught by its FAIL lines",
+    () => {
+      fs.writeFileSync(path.join(root, "code/test_checks.py"), PY_CHECKS);
+      const options = { source: "value.py", test: "test_checks.py" };
+      const run = plant(
+        [
+          PY_TRIPLED,
+          ["relabels", "n={number}", "N={number}"],
+          ["breaks the syntax", "def double(number):", "def double(number:"],
+        ],
+        ["--", "{fresh}", "--strict"],
+        options,
+      );
+      expect([run.status, run.lines], run.error).toEqual([
+        1,
+        [
+          "CAUGHT triples: doubles a number failed",
+          "CAUGHT relabels: labels failed",
+          expect.stringMatching(/^CRASHED breaks the syntax: no test failed, /),
+          "2 of 3 plants caught",
+        ],
+      ]);
+      const bare = plant([PY_TRIPLED], [], options);
+      expect([bare.status, bare.lines]).toEqual([2, []]);
+      expect(bare.error).toContain("IndexError");
+    },
+  );
+
+  python(
+    "a file whose tests nothing starts misses the plant, and stderr says why",
+    () => {
+      const FUNCTION =
+        "from value import double\n\ndef test_double():\n    assert double(3) == 6\n";
+      for (const text of [
+        FUNCTION,
+        `from unittest import mock\n${FUNCTION}`,
+        UNITTEST_CLASS,
+      ]) {
+        writeTest(FIND_SOURCE + text);
+        const run = plant([PY_TRIPLED], [], py);
+        expect([run.status, run.lines], text).toEqual([
+          1,
+          ["MISSED triples", "0 of 1 plants caught"],
+        ]);
+        expect(run.error).toContain(silent);
+      }
+    },
+  );
+
+  python("a script that prints only what fails is used", () => {
+    const fails =
+      "if not passed:\n    print('FAIL  doubles')\n    sys.exit(1)\n";
+    for (const text of [
+      `from value import double\npassed = double(3) == 6\n${fails}`,
+      `import io\n${UNITTEST_CLASS}tests = unittest.defaultTestLoader.loadTestsFromTestCase(Value)\npassed = unittest.TextTestRunner(stream=io.StringIO()).run(tests).wasSuccessful()\n${fails}`,
+    ]) {
+      writeTest(FIND_SOURCE + text);
+      const run = plant([PY_TRIPLED], [], py);
+      expect([run.status, run.lines], text).toEqual([
+        0,
+        ["CAUGHT triples: doubles failed", "1 of 1 plants caught"],
+      ]);
+      expect(run.error).toContain(silent);
+    }
+  });
+
+  python(
+    "no line makes a stopped unittest file count as caught, and a script's FAIL line does",
+    async () => {
+      const lines = ["ERROR: request", "FAIL: request", "FAIL  request"];
+      const machine = { limitSeconds: 3 };
+      const run = await plantWith(
+        lines.map((line) => [
+          `logs ${line}`,
+          "return number * 2",
+          `print("${line}", flush=True)\n    while True: pass`,
+        ]),
+        machine,
+        py,
+      );
+      expect([run.status, run.lines.slice(-4)]).toEqual([
+        1,
+        [
+          ...lines.map(
+            (line) =>
+              `TIMED OUT logs ${line}: the run took more than 3 s, so it doesn't count as caught`,
+          ),
+          "0 of 3 plants caught",
+        ],
+      ]);
+      writeTest(
+        `${FIND_SOURCE}from value import double\nif double(3) != 6:\n    print('FAIL  doubles', flush=True)\n    while True: pass\n`,
+      );
+      const script = await plantWith([PY_TRIPLED], machine, py);
+      expect([script.status, script.lines.slice(-2)]).toEqual([
+        0,
+        [
+          "CAUGHT triples: doubles failed, and the run was stopped because it took more than 3 s",
+          "1 of 1 plants caught",
+        ],
+      ]);
+    },
+  );
+
+  python(
+    "a script that runs another test runner is caught by what that prints",
+    () => {
+      const runs = (command: string) =>
+        `const done = Bun.spawnSync(${command}, { cwd: import.meta.dir });\n` +
+        "console.log(done.stdout.toString() + done.stderr.toString());\nprocess.exit(done.exitCode);\n";
+      for (const [source, plants, command, name] of [
+        [
+          "value.ts",
+          TRIPLED,
+          '[process.execPath, "test", "./value.test.ts"]',
+          "doubles",
+        ],
+        [
+          "value.py",
+          PY_TRIPLED,
+          `[${JSON.stringify(PYTHON)}, "test_value.py"]`,
+          "test_double",
+        ],
+      ] as const) {
+        fs.writeFileSync(path.join(root, "code/check.ts"), runs(command));
+        const run = plant([plants], [], { source, test: "check.ts" });
+        expect([run.status, run.lines], run.error).toEqual([
+          0,
+          [`CAUGHT triples: ${name} failed`, "1 of 1 plants caught"],
+        ]);
+      }
+    },
+  );
 });
 
 // Each of these tests copies Vitest's packages for several runs.
