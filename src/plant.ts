@@ -222,17 +222,17 @@ const python = (usesUnittest: boolean): Runner => ({
 
 // The reporter that Vitest loads beside its own. It adds a line to the report when a test of TEST ends and one when the
 // run ends, so that a run that the tool stops has still named the tests that failed before. Vitest takes TEST as a part
-// of a path, so it can run other files too.
+// of a path, so it can run other files too. The native realpath writes out a short Windows name such as RUNNER~1.
 // It also removes VP_VERSION, which `vp` sets and which makes Oxlint ignore .oxlintrc.json, before a test starts.
 const vitestReporter = (test: string, report: string) => `
 import { appendFileSync, realpathSync } from "node:fs";
 delete process.env.VP_VERSION;
-const test = realpathSync(${JSON.stringify(test)});
+const test = realpathSync.native(${JSON.stringify(test)});
 const write = (state, text) =>
   appendFileSync(${JSON.stringify(report)}, JSON.stringify([state, text.replace(/\\s+/g, " ").trim()]) + "\\n");
 export default class {
   onTestCaseResult(testCase) {
-    if (realpathSync(testCase.module.moduleId) === test) write(testCase.result().state, testCase.fullName);
+    if (realpathSync.native(testCase.module.moduleId) === test) write(testCase.result().state, testCase.fullName);
   }
   onTestRunEnd(modules, unhandled) {
     const suites = modules.flatMap((module) => [module, ...module.children.allSuites()]);

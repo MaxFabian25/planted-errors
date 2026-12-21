@@ -45,7 +45,8 @@ jobs:
           bun-version-file: package.json
       - run: bun install --frozen-lockfile
       - run: bun run build
-      - run: bun run test
+      # The other tests cover scripts that only the Verify job runs.
+      - run: bun test --timeout=180000 tests/plant.test.ts
 
   main:
     needs: [verify, systems]
