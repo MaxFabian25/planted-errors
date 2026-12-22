@@ -68,8 +68,7 @@ A planted mistake can make a test loop for ever. The tool stops a plant's run wh
 unchanged copy, though never before 2 minutes and always after 30 minutes, or when it holds 4 times as much memory,
 though never below 2 GB. It reads the memory five times a second, on macOS and Linux only. A process in a process group
 of its own isn't counted. The plant is TIMED OUT or OUT OF MEMORY, or CAUGHT when the run already named a failed
-test. With --lint-control a stopped plant is never CAUGHT, because the checker has to end by itself, and neither is one
-with a unittest file, because unittest names its failed tests only after the last one.
+test. With --lint-control a stopped plant is never CAUGHT, because the checker has to end by itself.
 
 Ctrl-C, a kill and a closed terminal stop the tool and TEST, and delete the copies. A closed terminal does so under
 \`nohup\` too, so use a job runner such as \`tmux\` for a long run. Ctrl-Z pauses the tool, and TEST runs on.
@@ -78,14 +77,14 @@ Prints CAUGHT, CRASHED, MISSED, TIMED OUT, OUT OF MEMORY or NOT APPLIED for each
 passed. A CAUGHT line names the tests that failed. For \`bun test\`, those are its \`(fail) name\` lines, without the one it
 prints for a beforeAll or afterAll hook. For Vitest, they are the tests of TEST that it reports as failed to a reporter
 which the tool adds. That one and Vitest's default reporter replace those in your configuration. For a Python file that
-runs unittest, they are the tests that unittest's own result holds as failed, among them one that was expected to fail
-and passed, but not a file that unittest can't load. For any other file, they are the lines that it prints as \`FAIL\`,
-two spaces and the check's name, which ends at the next two spaces, and the \`(fail) name\` lines of a \`bun test\` that it
-runs, when Bun counts a failed test. A file that starts unittest as another process prints such FAIL lines itself. A
-name that the unchanged copy also printed does not count. Check that those are the tests of the planted behaviour. A run
-that fails but names no failed test, as a plant that stops the file from loading does, or a \`bun test\` or Vitest run
-that ends before its summary, is CRASHED. That line gives the run's last line, or Vitest's first error outside a test,
-and the plant counts as not caught.
+runs unittest, they are the tests that unittest reports as failed, whichever runner the file uses, among them one that was
+expected to fail and passed, but not a file that doesn't load. For any other file, they are the lines that it prints as
+\`FAIL\`, two spaces and the check's name, which ends at the next two spaces, and the \`(fail) name\` lines of a
+\`bun test\` that it runs, when Bun counts a failed test. The tool can't see the tests of a unittest that TEST starts as
+another process, so such a TEST has to print those FAIL lines itself. A name that the unchanged copy also printed does
+not count. Check that those are the tests of the planted behaviour. A run that fails but names no failed test, as a
+plant that stops the file from loading does, or a \`bun test\` or Vitest run that ends before its summary, is CRASHED.
+That line gives the run's last line, or Vitest's first error outside a test, and the plant counts as not caught.
 When a run ends, the tool ends the processes that the run left, except one in a process group of its own, such as one
 started with \`detached: true\`. On Windows it ends only TEST itself. Once a plant was caught, the unchanged copy runs
 again after the last plant. If it fails then, a failed test left something outside its copy or a test does not always
@@ -119,8 +118,6 @@ interface Results {
 // The one place that knows how to start a kind of TEST and how to read its result.
 interface Runner {
   readonly name: string;
-  // Whether it names failed tests only after the last test, so that such a line in a stopped run comes from the code.
-  readonly namesAtEnd: boolean;
   // The command that runs TEST, as a path from the run's folder. A runner can write its own report to `report`.
   readonly command: (run: {
     readonly copy: string;
@@ -151,7 +148,6 @@ const printedFailures = (output: string) =>
 
 const bunTest: Runner = {
   name: "bun test",
-  namesAtEnd: false,
   command: ({ test }) => [process.execPath, "test", test],
   read: ({ output, status }) => {
     const finished = BUN_RAN.test(output);
@@ -172,7 +168,6 @@ const bunTest: Runner = {
 // A TEST that is a program of its own and prints its own lines.
 const script: Runner = {
   name: "the script",
-  namesAtEnd: false,
   command: ({ test }) => [process.execPath, test],
   read: ({ output, status }) => ({
     passed: Option.contains(status, 0),
@@ -183,44 +178,66 @@ const script: Runner = {
   }),
 };
 
-// Runs a Python TEST as `python3 TEST` would, and reports each unittest run in it from unittest's own result, because
-// the code under test can print anything that unittest prints. A run is reported as failed when it starts and with its
-// result when it ends, so one that the code ends early has not passed. A run inside a test is that test's business. A
-// file that unittest can't load is a _FailedTest in the result, but no test failed there.
+// Runs a Python TEST as `python3 TEST` would and reports each unittest run in it, because the code under test can print
+// anything that unittest prints. Every runner hands a result object to a suite or a test, which tells it what happens,
+// so the reporter listens there. A suite can have a `run` of its own, and a file can call `run` itself, so each way in
+// is watched. A run is reported as failed when it starts, with each test that fails, and with its verdict when it ends,
+// so one that the code ends early has not passed. A run inside a test is that test's business. A file that doesn't load
+// becomes a test that the loader itself makes up, but no test failed there. The report's own functions are taken before
+// TEST can replace them.
 const PYTHON_REPORTER = `
-import json, runpy, sys, unittest
+import os, runpy, sys, unittest
+from json import dumps
+from os import write
 
+report = os.open(__file__[:-3], os.O_APPEND | os.O_CREAT | os.O_WRONLY)
 running = False
+LOADERS = ("unittest.loader", "nose2.loader")
 
-def write(tests, passed, failed):
-    with open(__file__[:-3], "a") as report:
-        print(json.dumps({"tests": tests, "passed": passed, "failed": failed}), file=report)
+def tell(tests, passed, failed):
+    write(report, (dumps({"tests": tests, "passed": passed, "failed": failed}) + "\\n").encode())
 
-def watch(owner, method, result_of):
+def after(note, call):
+    def both(*args, **kwargs):
+        note(*args)
+        return call(*args, **kwargs)
+    return both
+
+def watch(owner, method):
     original = getattr(owner, method)
-    def run(self, *args, **kwargs):
+    def run(self, result=None, *args, **kwargs):
         global running
-        if running:
-            return original(self, *args, **kwargs)
+        if running or result is None:
+            return original(self, result, *args, **kwargs)
+        tests = 0
+        def started(test):
+            nonlocal tests
+            tests += 1
+        def failed(test, *details):
+            # A subtest that passes is told with None as its error.
+            if details[-1:] != (None,) and type(test).__module__ not in LOADERS:
+                tell(0, False, str(test).split()[:1])
+        notes = {"startTest": started, "addUnexpectedSuccess": failed, "addSubTest": failed, "addFailure": failed, "addError": failed}
+        calls = {name: getattr(result, name) for name in notes if hasattr(result, name)}
+        for name, call in calls.items():
+            setattr(result, name, after(notes[name], call))
         running = True
-        write(0, False, [])
-        returned = None
+        tell(0, False, [])
         try:
-            returned = original(self, *args, **kwargs)
+            returned = original(self, result, *args, **kwargs)
+            tell(tests, bool(result.wasSuccessful()), [])
             return returned
         finally:
             running = False
-            result = result_of(self, returned)
-            if result is not None:
-                tests = [test for test, _ in result.failures + result.errors] + result.unexpectedSuccesses
-                failed = [test for test in tests if not isinstance(test, unittest.loader._FailedTest)]
-                write(result.testsRun, result.wasSuccessful(), ["".join(str(test).split()[:1]) for test in failed])
+            for name, call in calls.items():
+                setattr(result, name, call)
     setattr(owner, method, run)
 
-watch(unittest.TestProgram, "runTests", lambda program, _: getattr(program, "result", None))
-watch(unittest.TextTestRunner, "run", lambda _, returned: returned)
+watch(unittest.BaseTestSuite, "__call__")
+watch(unittest.TestSuite, "run")
+watch(unittest.TestCase, "run")
 del sys.argv[0]
-runpy.run_path(sys.argv[0], run_name="__main__")
+runpy.run_path(os.path.abspath(sys.argv[0]), run_name="__main__")
 `;
 const unittestRun = Schema.decodeUnknownOption(
   Schema.fromJsonString(
@@ -235,9 +252,8 @@ const unittestRun = Schema.decodeUnknownOption(
 
 // A Python file, which runs its own unittest tests or prints its own lines. The report says which, because a file can
 // import unittest for its mocks alone.
-const python = (usesUnittest: boolean): Runner => ({
+const python: Runner = {
   name: "Python",
-  namesAtEnd: usesUnittest,
   command: ({ test, report }) => {
     const [first, second] =
       process.platform === "win32"
@@ -275,7 +291,7 @@ const python = (usesUnittest: boolean): Runner => ({
       last: lastLine(output),
     };
   },
-});
+};
 
 // The reporter that Vitest loads beside its own. It adds a line to the report when a test of TEST ends and one when the
 // run ends, so that a run that the tool stops has still named the tests that failed before. Vitest takes TEST as a part
@@ -311,7 +327,6 @@ const VITEST_PROGRAMS = [
 // `program` is a path from ROOT.
 const vitest = (program: string, args: ReadonlyArray<string>): Runner => ({
   name: "Vitest",
-  namesAtEnd: false,
   command: ({ copy, folder, test, report }) => {
     const reporter = `${report}.mjs`;
     fs.writeFileSync(reporter, vitestReporter(path.join(folder, test), report));
@@ -365,9 +380,7 @@ const importsOf = (test: string) => {
 // Vitest, so one that imports `bun:test` as well stays there.
 const runnerOf = (test: string, root: string): Option.Option<Runner> => {
   if (test.endsWith(".py")) {
-    return Option.some(
-      python(/\bunittest\b/.test(fs.readFileSync(test, "utf8"))),
-    );
+    return Option.some(python);
   }
   const imports = importsOf(test);
   if (
@@ -525,7 +538,9 @@ const outcome = (
   names: ReadonlyArray<string>,
 ) => {
   if (names.length === 0 || !finished) {
-    const reason = finished ? "no test failed" : `${runner.name} ended early`;
+    const reason = finished
+      ? "no failed test was named"
+      : `${runner.name} ended early`;
     return `CRASHED ${label}: ${reason}, the run ended with: ${last}`;
   }
   return caughtLine(label, names);
@@ -1122,6 +1137,16 @@ export const main = (argv: ReadonlyArray<string>, program: Program) =>
         try: () => copyTree(root, snapshot, leftOut, root),
         catch: (error) => new PlantError({ message: message(error) }),
       });
+      const missing = [folder, test, ...targetFiles].find(
+        (file) =>
+          !fs.existsSync(path.join(snapshot, path.relative(root, file))),
+      );
+      if (missing !== undefined) {
+        yield* stdio.err(
+          `${missing} is in a folder that the copies leave out: .git, __pycache__ or a Python virtual environment\n`,
+        );
+        return 2;
+      }
       const began = performance.now();
       const unchanged = yield* Effect.result(
         runCopy(Option.none(), unchangedLimits),
@@ -1169,7 +1194,7 @@ export const main = (argv: ReadonlyArray<string>, program: Program) =>
         failed.filter((name) => !printed.has(name));
       const scored = resolvedPlants.filter((plant) => plant.label !== rule);
       // A linter's run has to end by itself, because its exit status says whether it worked.
-      const stoppedCanBeCaught = rule === undefined && !runner.namesAtEnd;
+      const stoppedCanBeCaught = rule === undefined;
       const relativeTarget = (file: string) =>
         path.relative(folder, file).split(path.sep).join("/");
       if (rule !== undefined) {
@@ -1262,7 +1287,7 @@ export const main = (argv: ReadonlyArray<string>, program: Program) =>
         );
         if (Result.isFailure(planted)) {
           yield* stdio.out(
-            `CRASHED ${label}: no test failed, the run ended with: ${planted.failure.message}\n`,
+            `CRASHED ${label}: no failed test was named, the run ended with: ${planted.failure.message}\n`,
           );
           continue;
         }

@@ -82,12 +82,12 @@ Run `planted-errors` without arguments to print the full reference.
 
 A file's name and the modules that it imports itself decide how it runs:
 
-| `TEST`                                                      | Command                                                                              | Failed tests are read from                                                                |
-| ----------------------------------------------------------- | ------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------- |
-| `*.py`                                                      | `python3 -I -B -u TEST`, with `python` on Windows                                    | unittest's own result, or lines that read `FAIL  the name` when the file runs no unittest |
-| imports `vitest`, `vite-plus/test` or `@effect/vitest`      | `vp test run TEST` when `ROOT` holds Vite+, otherwise `vitest run TEST`, both on Bun | a Vitest reporter that the tool adds                                                      |
-| any other `*.test.*`, `*_test.*`, `*.spec.*`, or `*_spec.*` | `bun test TEST`                                                                      | Bun's `(fail)` lines                                                                      |
-| any other file                                              | `bun TEST`                                                                           | lines that read `FAIL  the name`, and the `(fail)` lines of a `bun test` that it runs     |
+| `TEST`                                                      | Command                                                                              | Failed tests are read from                                                                                    |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
+| `*.py`                                                      | `python3 -I -B -u TEST`, with `python` on Windows                                    | a reporter that the tool adds to unittest, or lines that read `FAIL  the name` when the file runs no unittest |
+| imports `vitest`, `vite-plus/test` or `@effect/vitest`      | `vp test run TEST` when `ROOT` holds Vite+, otherwise `vitest run TEST`, both on Bun | a Vitest reporter that the tool adds                                                                          |
+| any other `*.test.*`, `*_test.*`, `*.spec.*`, or `*_spec.*` | `bun test TEST`                                                                      | Bun's `(fail)` lines                                                                                          |
+| any other file                                              | `bun TEST`                                                                           | lines that read `FAIL  the name`, and the `(fail)` lines of a `bun test` that it runs                         |
 
 A file that imports `bun:test` never runs under Vitest.
 
@@ -100,7 +100,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 ```
 
-To run several unittest files, use a Python file that calls `unittest.main(module=None, argv=["", "discover", "-s", "tests"])`. The tool can't read the result of a unittest that your file starts as another process, so such a file has to print a line that reads `FAIL  the name` itself.
+To run several unittest files, use a Python file that calls `unittest.main(module=None, argv=["", "discover", "-s", "tests"])`. Your file can also use another runner, such as `unittest-xml-reporting`, `absltest` or Django's. The tool can't see the tests of a unittest that runs in another process, so a file that starts one has to print a line that reads `FAIL  the name` itself.
 
 ### Results
 
@@ -127,7 +127,6 @@ The exit code is 0 when every mistake was caught and 1 when one wasn't. It is 2 
 - The copies leave out `.git`, `__pycache__` and Python virtual environments. Use `--keep-git` when a test needs the repository's history.
 - The tool doesn't run pytest.
 - A Python test runs with the `python3` on your `PATH`, so activate a virtual environment first if the test needs its packages. If your project is installed there in editable mode, a test without the `sys.path` line above imports the original code instead of the copy, and every mistake is `MISSED`.
-- unittest gives its result only after the last test, so a Python mistake that makes a test loop is `TIMED OUT` even when an earlier test failed.
 - unittest counts a test as run when a decorator or `skipTest` skips it. A Python file whose tests are all skipped that way doesn't stop the tool, and every mistake is `MISSED`.
 - The copies hold your other files, `.env` included. They're in your temporary folder, and the tool deletes them when it ends or you press Ctrl-C.
 - A test changes only its copy when it writes inside `ROOT` through a relative path or a variable such as `PWD`. A test that writes to an absolute path from your code, your tests or `.env` changes the original file, and so does one that uses a URL such as `file:/...`.

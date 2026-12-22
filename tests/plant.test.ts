@@ -479,7 +479,9 @@ describe("scoring and copies", () => {
             "1 of 2 plants caught",
           ],
         ]);
-        expect(run.lines[0]).toMatch(/^CRASHED hook throws: no test failed/u);
+        expect(run.lines[0]).toMatch(
+          /^CRASHED hook throws: no failed test was named/u,
+        );
       }
     }
   });
@@ -989,7 +991,7 @@ describe("plant with scripts and Effect code", () => {
       ["CAUGHT triples: doubles a number failed", "1 of 2 plants caught"],
     ]);
     expect(run.lines[0]).toMatch(
-      /^CRASHED breaks the export: no test failed, the run ended with: /,
+      /^CRASHED breaks the export: no failed test was named, the run ended with: /,
     );
   });
 
@@ -1405,7 +1407,7 @@ describe("a Python test file", () => {
           "CAUGHT raises: test_double failed",
           "MISSED relabels",
           expect.stringMatching(
-            /^CRASHED breaks the syntax: no test failed, the run ended with: SyntaxError: /,
+            /^CRASHED breaks the syntax: no failed test was named, the run ended with: SyntaxError: /,
           ),
           "NOT APPLIED absent: the text to replace occurs 0 times",
           "2 of 5 plants caught",
@@ -1574,6 +1576,43 @@ describe("a Python test file", () => {
     },
   );
 
+  python(
+    "a file in a virtual environment stops the run, because no copy holds it",
+    () => {
+      const folder = path.join(root, "code/env");
+      fs.mkdirSync(folder);
+      fs.writeFileSync(path.join(folder, "pyvenv.cfg"), "");
+      fs.writeFileSync(path.join(folder, "value.py"), PY_SOURCE);
+      fs.writeFileSync(path.join(folder, "test_value.py"), PY_TEST);
+      const inside = { source: "env/value.py", test: "env/test_value.py" };
+      const run = plant([PY_TRIPLED], [root], inside);
+      expect([run.status, run.lines]).toEqual([2, []]);
+      expect(run.error).toContain(
+        "is in a folder that the copies leave out: .git, __pycache__ or a Python virtual environment",
+      );
+    },
+  );
+
+  python("a unittest file finds its own path from another folder", () => {
+    fs.writeFileSync(
+      path.join(root, "code/cli.py"),
+      "from value import double\nprint(double(3))\n",
+    );
+    writeTest(
+      `import subprocess, tempfile\n${PY_TEST.replace(
+        "        self.assertEqual(double(3), 6)",
+        '        script = str(Path(__file__).parent / "cli.py")\n        with tempfile.TemporaryDirectory() as folder:\n' +
+          "            run = subprocess.run([sys.executable, script], cwd=folder, capture_output=True, text=True)\n" +
+          '        self.assertEqual(run.stdout.strip(), "6", run.stderr)',
+      )}`,
+    );
+    const run = plant([PY_TRIPLED], [root], {
+      ...py,
+      cwd: path.join(root, "code"),
+    });
+    expect([run.status, run.lines], run.error).toEqual(caught);
+  });
+
   python("a unittest file can start processes that load it again", () => {
     writeTest(
       PY_TEST.replace(
@@ -1613,7 +1652,9 @@ describe("a Python test file", () => {
         [
           "CAUGHT triples: doubles a number failed",
           "CAUGHT relabels: labels failed",
-          expect.stringMatching(/^CRASHED breaks the syntax: no test failed, /),
+          expect.stringMatching(
+            /^CRASHED breaks the syntax: no failed test was named, /,
+          ),
           "2 of 3 plants caught",
         ],
       ]);
@@ -1668,7 +1709,7 @@ describe("a Python test file", () => {
   });
 
   python(
-    "no line makes a stopped unittest file count as caught, and a script's FAIL line does",
+    "a stopped run is caught by a test that failed before, and by a script's FAIL line, not by what a test prints",
     async () => {
       const lines = ["ERROR: request", "FAIL: request", "FAIL  request"];
       const machine = { limitSeconds: 3 };
@@ -1686,9 +1727,23 @@ describe("a Python test file", () => {
         [
           ...lines.map(
             (line) =>
-              `TIMED OUT logs ${line}: the run took more than 3 s, so it doesn't count as caught`,
+              `TIMED OUT logs ${line}: the run took more than 3 s and no test had failed, so it doesn't count as caught`,
           ),
           "0 of 3 plants caught",
+        ],
+      ]);
+      writeTest(
+        PY_TEST.replace(
+          "unittest.main()",
+          "    def test_waits(self):\n        while double(3) != 6: pass\n\n\nunittest.main()",
+        ),
+      );
+      const loop = await plantWith([PY_TRIPLED], machine, py);
+      expect([loop.status, loop.lines.slice(-2)]).toEqual([
+        0,
+        [
+          "CAUGHT triples: test_double failed, and the run was stopped because it took more than 3 s",
+          "1 of 1 plants caught",
         ],
       ]);
       writeTest(
@@ -1728,7 +1783,7 @@ describe("a Python test file", () => {
     expect([hook.status, hook.lines], hook.error).toEqual([
       1,
       [
-        expect.stringMatching(/^CRASHED triples: no test failed, /),
+        expect.stringMatching(/^CRASHED triples: no failed test was named, /),
         "0 of 1 plants caught",
       ],
     ]);
@@ -1746,7 +1801,7 @@ describe("a Python test file", () => {
     expect([run.status, run.lines], run.error).toEqual([
       1,
       [
-        "CRASHED triples: no test failed, the run ended with: FAILED (failures=1)",
+        "CRASHED triples: no failed test was named, the run ended with: FAILED (failures=1)",
         "0 of 1 plants caught",
       ],
     ]);
@@ -1772,9 +1827,11 @@ describe("a Python test file", () => {
       1,
       [
         "CAUGHT triples: test_double failed",
-        expect.stringMatching(/^CRASHED breaks the syntax: no test failed, /),
         expect.stringMatching(
-          /^CRASHED renames the function: no test failed, /,
+          /^CRASHED breaks the syntax: no failed test was named, /,
+        ),
+        expect.stringMatching(
+          /^CRASHED renames the function: no failed test was named, /,
         ),
         "1 of 3 plants caught",
       ],
@@ -1790,7 +1847,7 @@ describe("a Python test file", () => {
     expect([run.status, run.lines], run.error).toEqual([
       1,
       [
-        "CRASHED triples: no test failed, the run ended with: (fail) answers",
+        "CRASHED triples: no failed test was named, the run ended with: (fail) answers",
         "0 of 1 plants caught",
       ],
     ]);
@@ -1810,7 +1867,7 @@ describe("a Python test file", () => {
     expect([run.status, run.lines], run.error).toEqual([
       1,
       [
-        "CRASHED triples: no test failed, the run ended with: could not build",
+        "CRASHED triples: no failed test was named, the run ended with: could not build",
         "0 of 1 plants caught",
       ],
     ]);
@@ -1838,7 +1895,7 @@ describe("a Python test file", () => {
       expect([step.status, step.lines], step.error).toEqual([
         1,
         [
-          "CRASHED drops label: no test failed, the run ended with: ERROR: could not build",
+          "CRASHED drops label: no failed test was named, the run ended with: ERROR: could not build",
           "0 of 1 plants caught",
         ],
       ]);
@@ -1851,7 +1908,7 @@ describe("a Python test file", () => {
     const crashed = [
       1,
       [
-        expect.stringMatching(/^CRASHED plant: no test failed, /),
+        expect.stringMatching(/^CRASHED plant: no failed test was named, /),
         "0 of 1 plants caught",
       ],
     ];
@@ -2039,6 +2096,120 @@ describe("a Python test file", () => {
       expect([run.status, run.lines], run.error).toEqual(caught);
     });
 
+    // None of these uses unittest's own runner, and none sets an exit code.
+    const TESTS =
+      "tests = unittest.defaultTestLoader.loadTestsFromTestCase(Value)\n";
+    for (const [label, main] of [
+      [
+        "calls the suite and keeps objects of its own",
+        `class Own(unittest.TestResult):\n    def addFailure(self, test, error):\n        self.failures.append((object(), ""))\n\n\n${TESTS}tests(Own())\n`,
+      ],
+      [
+        "has a suite that hands on what other processes report",
+        `class Own(unittest.TestSuite):\n    def run(self, result):\n        for test in self:\n            result.startTest(test)\n            if double(3) != 6:\n                result.addFailure(test, (AssertionError, AssertionError("told"), None))\n\n\n${TESTS}Own([Value("test_double")])(unittest.TestResult())\n`,
+      ],
+      [
+        "runs each test by itself",
+        'result = unittest.TestResult()\nfor _ in range(1100):\n    Value("test_double").run(result)\n',
+      ],
+      [
+        "has a result that isn't unittest's",
+        `class Own:\n    shouldStop = False\n    failed = 0\n    def startTest(self, test): pass\n    def stopTest(self, test): pass\n    def addSuccess(self, test): pass\n    def addFailure(self, test, error): self.failed += 1\n    def wasSuccessful(self): return self.failed == 0\n\n\n${TESTS}tests.run(Own())\n`,
+      ],
+    ] as const) {
+      python(`and so does a runner that ${label}`, () => {
+        writeTest(PY_TEST.replace("unittest.main()", main));
+        const run = plant(
+          [PY_TRIPLED, ["relabels", "n={number}", "N={number}"]],
+          [],
+          py,
+        );
+        expect([run.status, run.lines], run.error).toEqual([
+          1,
+          [
+            "CAUGHT triples: test_double failed",
+            "MISSED relabels",
+            "1 of 2 plants caught",
+          ],
+        ]);
+      });
+    }
+
+    python(
+      "and a failed setUpClass counts when the file runs its suite",
+      () => {
+        writeTest(
+          PY_TEST.replace(
+            "    def test_double",
+            "    @classmethod\n    def setUpClass(cls):\n        cls.six = {6: 6}[double(3)]\n\n    def test_double",
+          ).replace(
+            "unittest.main()",
+            `${TESTS}tests.run(unittest.TestResult())`,
+          ),
+        );
+        const run = plant([PY_TRIPLED], [], py);
+        expect([run.status, run.lines], run.error).toEqual([
+          0,
+          ["CAUGHT triples: setUpClass failed", "1 of 1 plants caught"],
+        ]);
+      },
+    );
+
+    python("and a subtest that passes is no failed test", () => {
+      writeTest(
+        PY_TEST.replace(
+          "        self.assertEqual(double(3), 6)",
+          "        for number in (0, 3):\n            with self.subTest(number):\n                self.assertEqual(double(number), number + number)",
+        ).replace(
+          "unittest.main()",
+          "unittest.main(exit=False)\nsys.exit(double(1) != 2)",
+        ),
+      );
+      const run = plant(
+        [
+          PY_TRIPLED,
+          ["breaks a later step", "number * 2", "number * (2 + (number == 1))"],
+        ],
+        [],
+        py,
+      );
+      expect([run.status, run.lines], run.error).toEqual([
+        1,
+        [
+          "CAUGHT triples: test_double failed",
+          expect.stringMatching(
+            /^CRASHED breaks a later step: no failed test was named, /,
+          ),
+          "1 of 2 plants caught",
+        ],
+      ]);
+    });
+
+    python("and a test that nose2 makes up for a broken file is none", () => {
+      // nose2 gives such a test a class of its own, made in its loader.
+      writeTest(
+        `${FIND_SOURCE}import unittest\ntry:\n    import value\nexcept SyntaxError as broken:\n    def fail(self, error=broken):\n        raise error\n` +
+          '    Made = type("ModuleImportFailure", (unittest.TestCase,), {"value": fail, "__module__": "nose2.loader"})\n    unittest.TextTestRunner().run(Made("value"))\n    sys.exit(1)\nprint("loaded")\n',
+      );
+      const run = plant(
+        [["plant", "def double(number):", "def double(number:"]],
+        [],
+        py,
+      );
+      expect([run.status, run.lines], run.error).toEqual(crashed);
+    });
+
+    python("and the tests can replace what the reporter writes with", () => {
+      writeTest(
+        `import builtins\nfrom unittest import mock\nbuiltins.print = lambda *words, **options: None\n${PY_TEST.replace(
+          "    def test_double",
+          '    def setUp(self):\n        for name in ("builtins.open", "os.open", "os.write", "json.dumps"):\n            patch = mock.patch(name)\n            patch.start()\n            self.addCleanup(patch.stop)\n\n    def test_double',
+        )}`,
+      );
+      const run = plant([PY_TRIPLED], [], py);
+      expect([run.status, run.lines], run.error).toEqual(caught);
+    });
+
     python("and a run that the code ends early has not passed", () => {
       const run = plant(
         [["plant", LOGS, "import os\n    os._exit(0)"]],
@@ -2206,11 +2377,11 @@ describe("a test file for Vitest", () => {
     );
     expect(run.status, run.error).toBe(1);
     const expectedLines: ReadonlyArray<RegExp> = [
-      /^CRASHED does not load: .*no test failed, .*: broken$/u,
-      /^CRASHED is no code: .*no test failed, /u,
-      /^CRASHED exits: .*no test failed, .*process\.exit/u,
-      /^CRASHED fails outside a test: .*no test failed, .*: late$/u,
-      /^CRASHED hook throws: .*no test failed, .*: down$/u,
+      /^CRASHED does not load: .*no failed test was named, .*: broken$/u,
+      /^CRASHED is no code: .*no failed test was named, /u,
+      /^CRASHED exits: .*no failed test was named, .*process\.exit/u,
+      /^CRASHED fails outside a test: .*no failed test was named, .*: late$/u,
+      /^CRASHED hook throws: .*no failed test was named, .*: down$/u,
       /^CRASHED ends Vitest: .*Vitest ended early, /u,
       /^0 of 6 plants caught$/u,
     ];
