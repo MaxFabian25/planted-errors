@@ -95,14 +95,15 @@ copy fails or the arguments are wrong.
 const BUN_FAILED = /^\(fail\) (.+?)(?: \[\d+(?:\.\d+)?m?s\])?$/gm; // bun test's line for a failed test
 const BUN_HOOK = /(?:^| > )\(unnamed\)$/; // the name on that line when a beforeAll or afterAll hook failed
 const BUN_PASSED = /^ *(\d+) pass\r?$/gm; // bun test's count of passed tests
+const BUN_COUNTED = /^ *[1-9]\d* fail\r?$/m; // bun test's count of failed tests, when there are any
 const BUN_RAN = /^Ran \d+ tests? across /m; // bun test's last line, missing when the code ended the run early
 const BUN_UNMATCHED = /^error: regex .* matched 0 tests\. Searched /m;
 // A failed check of a TEST that prints its own lines, such as "FAIL  totals match  expected 3, got 4"
 const FAILED_CHECK = /^FAIL {2}(\S.*?)(?: {2}|$)/gm;
-// unittest's heading of a failed test, below the line that it draws above each one. The code under test can print the
-// same. A file that unittest's search can't load gets a heading too, as a _FailedTest of its own.
+// unittest's heading of a failed test, with the test's description between two lines that it draws. The code under test
+// can print the same. A file that unittest's search can't load gets a heading too, as a _FailedTest of its own.
 const UNITTEST_HEADING =
-  /={70}\r?\n(?:FAIL|ERROR): (\S+)( \(unittest\.loader\._FailedTest\b)?/gm;
+  /={70}\r?\n(?:FAIL|ERROR): (\S+)( \(unittest\.loader\._FailedTest\b)?(?=.*\r?\n(?:[^=\r\n].*\r?\n){0,3}-{70})/gm;
 // How unittest ends a run: the number of tests that it started, an empty line and its verdict, such as
 // "FAILED (failures=1, errors=2, expected failures=1)". Only its runs hold it.
 const UNITTEST_SUMMARY = /^Ran (\d+) tests? in .*\r?\n\r?\n(\w+)(.*)/gm;
@@ -146,40 +147,42 @@ const lastLine = (output: string) =>
 const bunFailures = (output: string) =>
   matches(output, BUN_FAILED).filter((name) => !BUN_HOOK.test(name));
 
-// The verdict says how many tests failed, and the last headings above it name them.
+// A verdict says how many tests failed, and the last headings above it name them. A failed test can quote the output of
+// another run below its own heading, so a heading that one verdict leaves over is there for the next.
 const unittestRuns = (output: string) => {
   let from = 0;
+  let names: ReadonlyArray<string> = [];
   return [...output.matchAll(UNITTEST_SUMMARY)].map((run) => {
     const [, tests, verdict, counts = ""] = run;
     const headings = [
       ...output.slice(from, run.index).matchAll(UNITTEST_HEADING),
     ];
     from = run.index;
-    const names = headings.flatMap(([, name = "", unloaded]) =>
-      unloaded === undefined ? [name] : [],
-    );
+    const loaded = headings.filter(([, , unloaded]) => unloaded === undefined);
+    names = [...names, ...loaded.map(([, name = ""]) => name)];
     const failures =
       [...counts.matchAll(UNITTEST_COUNT)].reduce(
         (sum, [, count]) => sum + Number(count),
         0,
       ) -
-      (headings.length - names.length);
-    return {
-      ranNone: tests === "0",
-      failed: verdict === "FAILED",
-      names: failures > 0 ? names.slice(-failures) : [],
-    };
+      (headings.length - loaded.length);
+    const left = Math.max(0, names.length - Math.max(0, failures));
+    const named = names.slice(left);
+    names = names.slice(0, left);
+    return { ranNone: tests === "0", failed: verdict === "FAILED", named };
   });
 };
 
 const unittestFailures = (output: string) =>
-  unique(unittestRuns(output).flatMap(({ names }) => names));
+  unique(unittestRuns(output).flatMap(({ named }) => named));
 
 // The failed tests that a program of its own names: its own lines, and those of a bun test or unittest that it ran.
 const printedFailures = (output: string) =>
   unique([
     ...unittestFailures(output),
-    ...(BUN_RAN.test(output) ? bunFailures(output) : []),
+    ...(BUN_RAN.test(output) && BUN_COUNTED.test(output)
+      ? bunFailures(output)
+      : []),
     ...matches(output, FAILED_CHECK),
   ]);
 

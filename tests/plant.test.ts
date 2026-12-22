@@ -1775,6 +1775,26 @@ describe("a Python test file", () => {
     ]);
   });
 
+  test("a line of the code is no failed test when bun test counts none", () => {
+    fs.writeFileSync(
+      path.join(root, "code/value.test.ts"),
+      'import { test } from "bun:test";\nimport { double } from "./value.ts";\ntest("reports", () => { if (double(3) !== 6) console.log("(fail) sync"); });\n',
+    );
+    fs.writeFileSync(
+      path.join(root, "code/check.ts"),
+      'const run = Bun.spawnSync([process.execPath, "test", "./value.test.ts"], { cwd: import.meta.dir, stdout: "inherit", stderr: "inherit" });\n' +
+        'const { double } = await import("./value.ts");\nif (run.exitCode !== 0 || double(3) !== 6) { console.log("could not build"); process.exit(1); }\n',
+    );
+    const run = plant([TRIPLED], [], { source: "value.ts", test: "check.ts" });
+    expect([run.status, run.lines], run.error).toEqual([
+      1,
+      [
+        "CRASHED triples: no test failed, the run ended with: could not build",
+        "0 of 1 plants caught",
+      ],
+    ]);
+  });
+
   python("a line that the code prints is no heading of unittest", () => {
     const logs = [
       "logs and triples",
@@ -1811,7 +1831,8 @@ describe("a Python test file", () => {
   });
 
   describe("unittest's verdict decides, not a banner that the code prints", () => {
-    const BANNER = 'print("=" * 80); print("ERROR: disk is full")';
+    const BANNER =
+      'print("=" * 80); print("ERROR: disk is full"); print("-" * 80)';
     const crashed = [
       1,
       [
@@ -1913,6 +1934,72 @@ describe("a Python test file", () => {
       expect([run.status, run.lines], run.error).toEqual([
         0,
         ["CAUGHT plant: test_double failed", "1 of 1 plants caught"],
+      ]);
+    });
+
+    python(
+      "and a message that holds such a banner keeps the test's name",
+      () => {
+        const run = plant(
+          [
+            [
+              "plant",
+              LOGS,
+              'raise ValueError("\\n" + "=" * 80 + "\\nERROR: disk is full")',
+            ],
+          ],
+          [],
+          py,
+        );
+        expect([run.status, run.lines], run.error).toEqual([
+          0,
+          ["CAUGHT plant: test_double failed", "1 of 1 plants caught"],
+        ]);
+      },
+    );
+
+    python("and a description of several lines keeps the test's name", () => {
+      writeTest(
+        PY_TEST.replace(
+          "        self.assertEqual(double(3), 6)",
+          '        """Doubles a number."""\n        with self.subTest("three\\nand no more"):\n            self.assertEqual(double(3), 6)',
+        ),
+      );
+      const run = plant([PY_TRIPLED], [], py);
+      expect([run.status, run.lines], run.error).toEqual(caught);
+    });
+
+    python("and a failed test counts when it quotes another run", () => {
+      // The project that this code makes has a test of its own, whose output the failed test shows.
+      fs.writeFileSync(
+        path.join(root, "code/scaffold.py"),
+        'MODULE = "def total(prices):\\n    return sum(prices)\\n"\nFLAG = 0\n',
+      );
+      writeTest(
+        `${FIND_SOURCE}import subprocess, tempfile, unittest\nimport scaffold\n\n\nclass Scaffold(unittest.TestCase):\n` +
+          "    def test_new_project(self):\n        with tempfile.TemporaryDirectory() as folder:\n" +
+          '            Path(folder, "prices.py").write_text(scaffold.MODULE)\n' +
+          '            Path(folder, "test_prices.py").write_text("import unittest\\nfrom prices import total\\n\\n\\nclass Total(unittest.TestCase):\\n    def test_total(self):\\n        self.assertEqual(total([1, 2]), 3)\\n")\n' +
+          '            result = subprocess.run([sys.executable, "-m", "unittest"], cwd=folder, capture_output=True, text=True)\n' +
+          "        self.assertEqual(result.returncode, scaffold.FLAG, result.stderr)\n\n\nunittest.main()\n",
+      );
+      const run = plant(
+        [
+          ["renames the function", "def total(", "def totals("],
+          ["adds wrongly", "sum(prices)", "sum(prices) + 1"],
+          ["wants a failing project", "FLAG = 0", "FLAG = 1"],
+        ],
+        [],
+        { source: "scaffold.py", test: "test_value.py" },
+      );
+      expect([run.status, run.lines], run.error).toEqual([
+        0,
+        [
+          "CAUGHT renames the function: test_new_project failed",
+          "CAUGHT adds wrongly: test_total, test_new_project failed",
+          "CAUGHT wants a failing project: test_new_project failed",
+          "3 of 3 plants caught",
+        ],
       ]);
     });
 

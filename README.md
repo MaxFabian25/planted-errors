@@ -127,7 +127,7 @@ The exit code is 0 when every mistake was caught and 1 when one wasn't. It is 2 
 - A Python test runs with the `python3` on your `PATH`, so activate a virtual environment first if the test needs its packages. If your project is installed there in editable mode, a test without the `sys.path` line above imports the original code instead of the copy, and every mistake is `MISSED`.
 - A test marked `expectedFailure` that starts to pass is `CRASHED`, although unittest fails the run for it.
 - unittest names its failed tests only after the last one, so a Python mistake that makes a test loop is `TIMED OUT` even when an earlier test failed.
-- unittest counts a skipped test as one that ran. A Python file whose tests are all skipped therefore doesn't stop the tool, and every mistake is `MISSED`.
+- unittest counts a test as run when a decorator or `skipTest` skips it. A Python file whose tests are all skipped that way doesn't stop the tool, and every mistake is `MISSED`.
 - The copies hold your other files, `.env` included. They're in your temporary folder, and the tool deletes them when it ends or you press Ctrl-C.
 - A test changes only its copy when it writes inside `ROOT` through a relative path or a variable such as `PWD`. A test that writes to an absolute path from your code, your tests or `.env` changes the original file, and so does one that uses a URL such as `file:/...`.
 - Every run shares what is outside `ROOT`, such as a database. If a test fails before it cleans up there, what it leaves can make the next result wrong. The last run of the unchanged copy notices this only when the leftovers make a test fail.
