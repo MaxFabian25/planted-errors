@@ -185,11 +185,11 @@ const script: Runner = {
 // Runs a Python TEST as `python3 TEST` would and reports each unittest run in it, because the code under test can print
 // anything that unittest prints. Every runner hands a result object to a suite or a test, which tells it what happens,
 // so the reporter listens there. A suite or a test can have a `run` of its own, and a file can call `run` itself, so
-// each of unittest's own ways in is watched. It reports each test that starts or fails, as a run that has not passed, and
-// the verdict when the run ends, so one that the code ends early has not passed. A run inside a test is that test's
-// business. A runner's own result object may have no verdict, and what it is told of may have no `id`, but neither may
-// break the run. An id can hold the path of the copy, so the random end of its folder's name goes, and a test has the
-// same id in each copy. The report's own functions are taken before TEST can replace them.
+// each of unittest's own ways in is watched. It reports when a run starts and each test that starts or fails, as a run
+// that has not passed, and the verdict when the run ends, so one that the code ends early has not passed. A run inside a
+// test is that test's business. A runner's own result object may have no verdict, and what it is told of may have no
+// `id`, but neither may break the run. An id can hold the path of the copy, so the random end of its folder's name goes,
+// and a test has the same id in each copy. The report's own functions are taken before TEST can replace them.
 const PYTHON_REPORTER = `
 import os, runpy, sys, unittest
 from json import dumps
@@ -236,6 +236,7 @@ def watch(owner, method):
         for name, call in calls.items():
             setattr(result, name, after(notes[name], call))
         running = True
+        tell(False)
         try:
             returned = original(self, result, *args, **kwargs)
             tell(bool(getattr(result, "wasSuccessful", lambda: not bad)()))
@@ -268,16 +269,25 @@ const unittestLine = Schema.decodeUnknownOption(
 const unittestLines = ({ report }: RunResult) =>
   splitLines(report).flatMap((line) => Option.toArray(unittestLine(line)));
 
-// The name of a test's method and what comes before it, without the values that a subtest or a parameter adds. The id
-// "test_value.Value.test_double (number=3)" gives "test_double" and "test_value.Value".
-const nameParts = (id: string) => {
-  const parts = id.replace(/[\s([].*/s, "").split(".");
+// The values that a subtest or a parameter adds to a test's name.
+const VALUES = /[\s([].*/s;
+// The name of a test's method and what comes before it, without such values. The id
+// "test_value.Value.test_double (number=3)" gives "test_double" and "test_value.Value". Both can hold a dot of their own,
+// so an id that starts with the class is cut there.
+const nameParts = ([type, id]: typeof UnittestTest.Type) => {
+  if (id.startsWith(`${type}.`)) {
+    return {
+      name: id.slice(type.length + 1).replace(VALUES, ""),
+      before: type,
+    };
+  }
+  const parts = id.replace(VALUES, "").split(".");
   return { name: parts.at(-1) ?? id, before: parts.slice(0, -1).join(".") };
 };
 // What the tests of one class share. A runner can wrap each test in a class of its own, and then the id tells them
 // apart. A runner can also give a made-up test the id of a real one, and then the class does.
-const kindOf = ([type, id]: typeof UnittestTest.Type) =>
-  `${type} ${nameParts(id).before}`;
+const kindOf = (test: typeof UnittestTest.Type) =>
+  `${test[0]} ${nameParts(test).before}`;
 // How unittest reports a fixture that fails, such as "setUpClass (test_value.Value)". It is no test of its own.
 const FIXTURE = /^(?:setUp|tearDown)(?:Class|Module) \(/;
 
@@ -309,7 +319,7 @@ const python: Runner = {
     const failed = lines
       .flatMap((line) => line.failed)
       .filter((test) => real.has(kindOf(test)) || FIXTURE.test(test[1]))
-      .map(([, id]) => nameParts(id).name);
+      .map((test) => nameParts(test).name);
     // A file can exit 0 when a test fails, as with `unittest.main(exit=False)`. Its last run then has to pass. pytest
     // gives each test a run of its own, so when a test failed or a class is missing, as many runs have to pass as in the
     // unchanged copy. That allows for a test that passes when it is run again, and for a suite that the code runs to see

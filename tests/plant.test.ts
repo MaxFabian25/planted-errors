@@ -1524,6 +1524,18 @@ describe("a Python test file", () => {
     );
   }
 
+  python("a file that exits 0 before its first test stops the run", () => {
+    writeTest(
+      PY_TEST.replace(
+        "    def test_double",
+        '    @classmethod\n    def setUpClass(cls):\n        print("needs a server")\n        sys.exit(0)\n\n    def test_double',
+      ),
+    );
+    const run = plant([PY_TRIPLED], [], py);
+    expect([run.status, run.lines], run.error).toEqual([2, []]);
+    expect(run.error).toContain("exited 0 and ended with:\nneeds a server");
+  });
+
   python("a failing unchanged copy shows unittest's traceback", () => {
     fs.writeFileSync(
       path.join(root, "code/value.py"),
@@ -2392,6 +2404,25 @@ describe("a Python test file", () => {
         ]);
       },
     );
+
+    python("and a dot or a bracket in a name stays out of the way", () => {
+      for (const [main, name] of [
+        [
+          'setattr(Value, "test_a.json", Value.test_double)\ndel Value.test_double',
+          "test_a.json",
+        ],
+        ['Value = type("Value[0.5]", (Value,), {})', "test_double"],
+      ] as const) {
+        writeTest(
+          PY_TEST.replace("unittest.main()", `${main}\nunittest.main()`),
+        );
+        const run = plant([PY_TRIPLED], [], py);
+        expect([run.status, run.lines], run.error).toEqual([
+          0,
+          [`CAUGHT triples: ${name} failed`, "1 of 1 plants caught"],
+        ]);
+      }
+    });
 
     python("and a test that passes when it is run again has not failed", () => {
       writeTest(
