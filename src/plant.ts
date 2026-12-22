@@ -33,20 +33,21 @@ Usage: ${command} [--keep-git] [--lint-control=RULE] SOURCE TEST PLANTS_JSON [RO
 PLANTS_JSON holds a list of [label, old, new] or [label, old, new, file]: each plant replaces the one place where \`old\`
 occurs in SOURCE (or in \`file\`, a path relative to ROOT) with \`new\`. ROOT is snapshotted once and cloned into an
 isolated copy for each run (using copy-on-write where supported, falling back to a full copy); it must hold SOURCE,
-TEST, every planted \`file\` and every file TEST reads, and defaults to SOURCE's folder. Symlinks that escape ROOT or
-the copy are rejected. Each copy leaves out every \`__pycache__\`, \`.venv\` and \`.git\` in ROOT, so a TEST that runs
-git in its copy fails there. With --keep-git the copies keep \`.git\`; a ROOT whose \`.git\` is a file, as in a linked
-worktree, then stops the run, because its copies would share the original's index and branches.
+TEST, every planted \`file\` and every file TEST reads, and defaults to SOURCE's folder. Symlinks that escape ROOT or the
+copy are rejected. Each copy leaves out every \`__pycache__\`, \`.git\` and Python virtual environment in ROOT, so a TEST
+that runs git in its copy fails there. With --keep-git the copies keep \`.git\`; a ROOT whose \`.git\` is a file, as in a
+linked worktree, then stops the run, because its copies would share the original's index and branches.
 TEST runs in the copy of the folder you are in, or of ROOT when you are outside it, so it finds the same bunfig.toml,
-.env and relative paths as your own runs. A \`.py\` file runs as \`python3 -I -B -u TEST\`, with \`python\` on Windows, so a
-unittest file has to call \`unittest.main()\` itself. For any other file, what TEST itself imports decides how it runs. A
-file that imports \`vitest\`, \`vite-plus/test\` or \`@effect/vitest\` runs under Vitest on Bun, as \`vp test run TEST\` when
-ROOT holds Vite+ and as \`vitest run TEST\` otherwise. A file that imports \`bun:test\`, or none of these, runs as
-\`bun test TEST\` when its name is \`*.test.*\`, \`*_test.*\`, \`*.spec.*\` or \`*_spec.*\`, and as \`bun TEST\` otherwise.
-TEST must find SOURCE by a path relative to itself. NO_COLOR is set and FORCE_COLOR and PYTHON_COLORS are removed, so
-the output stays plain. VP_VERSION, which \`vp\` sets, is removed, because Oxlint ignores .oxlintrc.json when it is there.
-PWD and every other variable that holds one path under ROOT point into the copy. A value that Bun loads from .env stays
-as it is, so an absolute path there still names the original file.
+.env and relative paths as your own runs. A \`.py\` file runs as with \`python3 -I -B -u TEST\`, or \`python\` on Windows,
+through a small file that reports what unittest finds, so a unittest file has to call \`unittest.main()\` itself. For any
+other file, what TEST itself imports decides how it runs. A file that imports \`vitest\`, \`vite-plus/test\` or
+\`@effect/vitest\` runs under Vitest on Bun, as \`vp test run TEST\` when ROOT holds Vite+ and as \`vitest run TEST\`
+otherwise. A file that imports \`bun:test\`, or none of these, runs as \`bun test TEST\` when its name is \`*.test.*\`,
+\`*_test.*\`, \`*.spec.*\` or \`*_spec.*\`, and as \`bun TEST\` otherwise. TEST must find SOURCE by a path relative to itself.
+NO_COLOR is set and FORCE_COLOR and PYTHON_COLORS are removed, so the output stays plain. VP_VERSION, which \`vp\` sets,
+is removed, because Oxlint ignores .oxlintrc.json when it is there. PWD and every other variable that holds one path
+under ROOT point into the copy. A value that Bun loads from .env stays as it is, so an absolute path there still names
+the original file.
 Everything after \`--\` is passed to TEST as its arguments. In each of them, \`{fresh}\` becomes the path of a folder that
 does not exist yet, a new one for each run, for a TEST that writes its results to a folder it must create itself. The
 folder goes when its run ends.
@@ -76,14 +77,15 @@ Ctrl-C, a kill and a closed terminal stop the tool and TEST, and delete the copi
 Prints CAUGHT, CRASHED, MISSED, TIMED OUT, OUT OF MEMORY or NOT APPLIED for each plant, after the unchanged copy has
 passed. A CAUGHT line names the tests that failed. For \`bun test\`, those are its \`(fail) name\` lines, without the one it
 prints for a beforeAll or afterAll hook. For Vitest, they are the tests of TEST that it reports as failed to a reporter
-which the tool adds. That one and Vitest's default reporter replace those in your configuration. For a Python file, they
-are unittest's \`FAIL: name\` and \`ERROR: name\` headings when the run holds its \`Ran N tests\` line, as many as the
-verdict below that line counts, without the one for a file that unittest can't load. For any other file, they are the
-lines that it prints as \`FAIL\`, two spaces and the check's name, which ends at the next two spaces, and what \`bun test\`
-or unittest names when the file runs one of them and passes on its output. A name that the unchanged copy also printed
-does not count. Check that those are the tests of the planted behaviour. A run that fails but names no failed test, as a
-plant that stops the file from loading does, or a \`bun test\` or Vitest run that ends before its summary, is CRASHED.
-That line gives the run's last line, or Vitest's first error outside a test, and the plant counts as not caught.
+which the tool adds. That one and Vitest's default reporter replace those in your configuration. For a Python file that
+runs unittest, they are the tests that unittest's own result holds as failed, among them one that was expected to fail
+and passed, but not a file that unittest can't load. For any other file, they are the lines that it prints as \`FAIL\`,
+two spaces and the check's name, which ends at the next two spaces, and the \`(fail) name\` lines of a \`bun test\` that it
+runs, when Bun counts a failed test. A file that starts unittest as another process prints such FAIL lines itself. A
+name that the unchanged copy also printed does not count. Check that those are the tests of the planted behaviour. A run
+that fails but names no failed test, as a plant that stops the file from loading does, or a \`bun test\` or Vitest run
+that ends before its summary, is CRASHED. That line gives the run's last line, or Vitest's first error outside a test,
+and the plant counts as not caught.
 When a run ends, the tool ends the processes that the run left, except one in a process group of its own, such as one
 started with \`detached: true\`. On Windows it ends only TEST itself. Once a plant was caught, the unchanged copy runs
 again after the last plant. If it fails then, a failed test left something outside its copy or a test does not always
@@ -95,19 +97,12 @@ copy fails or the arguments are wrong.
 const BUN_FAILED = /^\(fail\) (.+?)(?: \[\d+(?:\.\d+)?m?s\])?$/gm; // bun test's line for a failed test
 const BUN_HOOK = /(?:^| > )\(unnamed\)$/; // the name on that line when a beforeAll or afterAll hook failed
 const BUN_PASSED = /^ *(\d+) pass\r?$/gm; // bun test's count of passed tests
-const BUN_COUNTED = /^ *[1-9]\d* fail\r?$/m; // bun test's count of failed tests, when there are any
+// bun test's count of failed tests, when there are any. With --bail it prints the second form alone.
+const BUN_COUNTED = /^(?: *[1-9]\d* fail|Bailed out after \d+ failures?)\r?$/m;
 const BUN_RAN = /^Ran \d+ tests? across /m; // bun test's last line, missing when the code ended the run early
 const BUN_UNMATCHED = /^error: regex .* matched 0 tests\. Searched /m;
 // A failed check of a TEST that prints its own lines, such as "FAIL  totals match  expected 3, got 4"
 const FAILED_CHECK = /^FAIL {2}(\S.*?)(?: {2}|$)/gm;
-// unittest's heading of a failed test, with the test's description between two lines that it draws. The code under test
-// can print the same. A file that unittest's search can't load gets a heading too, as a _FailedTest of its own.
-const UNITTEST_HEADING =
-  /={70}\r?\n(?:FAIL|ERROR): (\S+)( \(unittest\.loader\._FailedTest\b)?(?=.*\r?\n(?:[^=\r\n].*\r?\n){0,3}-{70})/gm;
-// How unittest ends a run: the number of tests that it started, an empty line and its verdict, such as
-// "FAILED (failures=1, errors=2, expected failures=1)". Only its runs hold it.
-const UNITTEST_SUMMARY = /^Ran (\d+) tests? in .*\r?\n\r?\n(\w+)(.*)/gm;
-const UNITTEST_COUNT = /[(,] ?(?:failures|errors)=(\d+)/g; // not the expected failures
 
 // What a run says about its tests.
 interface Results {
@@ -147,42 +142,10 @@ const lastLine = (output: string) =>
 const bunFailures = (output: string) =>
   matches(output, BUN_FAILED).filter((name) => !BUN_HOOK.test(name));
 
-// A verdict says how many tests failed, and the last headings above it name them. A failed test can quote the output of
-// another run below its own heading, so a heading that one verdict leaves over is there for the next.
-const unittestRuns = (output: string) => {
-  let from = 0;
-  let names: ReadonlyArray<string> = [];
-  return [...output.matchAll(UNITTEST_SUMMARY)].map((run) => {
-    const [, tests, verdict, counts = ""] = run;
-    const headings = [
-      ...output.slice(from, run.index).matchAll(UNITTEST_HEADING),
-    ];
-    from = run.index;
-    const loaded = headings.filter(([, , unloaded]) => unloaded === undefined);
-    names = [...names, ...loaded.map(([, name = ""]) => name)];
-    const failures =
-      [...counts.matchAll(UNITTEST_COUNT)].reduce(
-        (sum, [, count]) => sum + Number(count),
-        0,
-      ) -
-      (headings.length - loaded.length);
-    const left = Math.max(0, names.length - Math.max(0, failures));
-    const named = names.slice(left);
-    names = names.slice(0, left);
-    return { ranNone: tests === "0", failed: verdict === "FAILED", named };
-  });
-};
-
-const unittestFailures = (output: string) =>
-  unique(unittestRuns(output).flatMap(({ named }) => named));
-
-// The failed tests that a program of its own names: its own lines, and those of a bun test or unittest that it ran.
+// The failed tests that a program of its own names: its own lines, and those of a bun test that it ran.
 const printedFailures = (output: string) =>
   unique([
-    ...unittestFailures(output),
-    ...(BUN_RAN.test(output) && BUN_COUNTED.test(output)
-      ? bunFailures(output)
-      : []),
+    ...(BUN_COUNTED.test(output) ? bunFailures(output) : []),
     ...matches(output, FAILED_CHECK),
   ]);
 
@@ -220,12 +183,62 @@ const script: Runner = {
   }),
 };
 
-// A Python file, which runs its own unittest tests or prints its own lines. Its output says which, because a file can
+// Runs a Python TEST as `python3 TEST` would, and reports each unittest run in it from unittest's own result, because
+// the code under test can print anything that unittest prints. A run is reported as failed when it starts and with its
+// result when it ends, so one that the code ends early has not passed. A run inside a test is that test's business. A
+// file that unittest can't load is a _FailedTest in the result, but no test failed there.
+const PYTHON_REPORTER = `
+import json, runpy, sys, unittest
+
+running = False
+
+def write(tests, passed, failed):
+    with open(__file__[:-3], "a") as report:
+        print(json.dumps({"tests": tests, "passed": passed, "failed": failed}), file=report)
+
+def watch(owner, method, result_of):
+    original = getattr(owner, method)
+    def run(self, *args, **kwargs):
+        global running
+        if running:
+            return original(self, *args, **kwargs)
+        running = True
+        write(0, False, [])
+        returned = None
+        try:
+            returned = original(self, *args, **kwargs)
+            return returned
+        finally:
+            running = False
+            result = result_of(self, returned)
+            if result is not None:
+                tests = [test for test, _ in result.failures + result.errors] + result.unexpectedSuccesses
+                failed = [test for test in tests if not isinstance(test, unittest.loader._FailedTest)]
+                write(result.testsRun, result.wasSuccessful(), ["".join(str(test).split()[:1]) for test in failed])
+    setattr(owner, method, run)
+
+watch(unittest.TestProgram, "runTests", lambda program, _: getattr(program, "result", None))
+watch(unittest.TextTestRunner, "run", lambda _, returned: returned)
+del sys.argv[0]
+runpy.run_path(sys.argv[0], run_name="__main__")
+`;
+const unittestRun = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      tests: Schema.Finite,
+      passed: Schema.Boolean,
+      failed: Schema.Array(Schema.String),
+    }),
+  ),
+  { onExcessProperty: "error" },
+);
+
+// A Python file, which runs its own unittest tests or prints its own lines. The report says which, because a file can
 // import unittest for its mocks alone.
 const python = (usesUnittest: boolean): Runner => ({
   name: "Python",
   namesAtEnd: usesUnittest,
-  command: ({ test }) => {
+  command: ({ test, report }) => {
     const [first, second] =
       process.platform === "win32"
         ? ["python", "python3"]
@@ -234,23 +247,30 @@ const python = (usesUnittest: boolean): Runner => ({
     if (program === null) {
       throw new Error("no python3 or python on PATH runs the test");
     }
+    const reporter = `${report}.py`;
+    fs.writeFileSync(reporter, PYTHON_REPORTER);
     // Without -u, what a script printed before the tool stops it is lost.
-    return [program, "-I", "-B", "-u", test];
+    return [program, "-I", "-B", "-u", reporter, test];
   },
-  read: ({ output, status }) => {
-    const runs = unittestRuns(output);
-    // `unittest.main(exit=False)` exits 0 when a test fails. A test can run a unittest of its own, so the last one counts.
-    const failed = runs.at(-1)?.failed ?? false;
+  read: ({ output, report, status }) => {
+    const runs = splitLines(report).flatMap((line) =>
+      Option.toArray(unittestRun(line)),
+    );
+    // `unittest.main(exit=False)` exits 0 when a test fails. The code can run a suite of its own before the tests, so the
+    // last run counts.
+    const passed = runs.at(-1)?.passed ?? true;
     return {
-      passed: Option.contains(status, 0) && !failed,
+      passed: Option.contains(status, 0) && passed,
       failed:
-        runs.length > 0 ? unittestFailures(output) : printedFailures(output),
+        runs.length > 0
+          ? unique(runs.flatMap(({ failed }) => failed))
+          : printedFailures(output),
       finished: true,
       // An error in setUpClass runs no test either. Python 3.12 and later exit 5 when no test ran.
       empty:
         runs.length > 0 &&
-        runs.every(({ ranNone }) => ranNone) &&
-        !failed &&
+        runs.every(({ tests }) => tests === 0) &&
+        passed &&
         (Option.contains(status, 0) || Option.contains(status, 5)),
       last: lastLine(output),
     };
@@ -384,7 +404,8 @@ const TAIL = 40; // lines of a failed unchanged run that stderr shows
 const NAMED = 3; // failed tests a CAUGHT line names
 const KEEP_GIT = "--keep-git"; // before `--`, keeps .git in each copy
 const LINT_CONTROL = "--lint-control=";
-// What each copy leaves out. A .venv links to a Python outside ROOT, and bytecode in __pycache__ could hide a plant.
+// What each copy leaves out, beside each folder with a pyvenv.cfg. A virtual environment links to a Python outside ROOT,
+// also when .venv is a link itself, and bytecode in __pycache__ could hide a plant.
 const LEFT_OUT = [".git", ".venv", "__pycache__"];
 
 export class PlantError extends Schema.TaggedError<
@@ -599,7 +620,7 @@ const copyFileCow = (from: string, to: string) => {
   }
 };
 
-// Copies a folder with its symlinks, leaving out every entry with a name in leftOut,
+// Copies a folder with its symlinks, leaving out every entry with a name in leftOut and every virtual environment,
 // rejecting symlinks that escape realRoot, and refusing a named pipe or device instead of reading it forever.
 const copyTree = (
   from: string,
@@ -609,10 +630,13 @@ const copyTree = (
 ) => {
   fs.mkdirSync(to, { recursive: true });
   for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
-    if (leftOut.has(entry.name)) {
+    const source = path.join(from, entry.name);
+    if (
+      leftOut.has(entry.name) ||
+      (entry.isDirectory() && fs.existsSync(path.join(source, "pyvenv.cfg")))
+    ) {
       continue;
     }
-    const source = path.join(from, entry.name);
     const target = path.join(to, entry.name);
     if (entry.isSymbolicLink()) {
       const linkTarget = validateLink(source, realRoot);
