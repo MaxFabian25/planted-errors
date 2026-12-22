@@ -692,6 +692,39 @@ describe("the folder and variables a test gets", () => {
     }
   });
 
+  test("a list of paths points into the copy, but not into a virtual environment that no copy holds", () => {
+    const outside = path.join(base, "outside");
+    const environments = [
+      path.join(root, "env/bin"),
+      path.join(root, ".venv/bin"),
+    ];
+    for (const folder of environments) {
+      fs.mkdirSync(folder, { recursive: true });
+    }
+    fs.writeFileSync(path.join(root, "env/pyvenv.cfg"), "");
+    const address = `sqlite:${path.join(root, "data.db")}`;
+    fs.writeFileSync(
+      path.join(root, "code/value.test.ts"),
+      TEST.replace(
+        "  expect(",
+        '  const [code = "", ...rest] = (process.env["FOLDERS"] ?? "").split(require("node:path").delimiter).reverse();\n' +
+          '  expect(require("node:fs").realpathSync(code)).toBe(require("node:path").resolve("code"));\n' +
+          `  expect([...rest, process.env["ACTIVE"], process.env["ADDRESS"]]).toEqual(${JSON.stringify([...environments.toReversed(), outside, path.join(root, "env"), address])});\n  expect(`,
+      ),
+    );
+    const run = plant([TRIPLED], [root], {
+      cwd: root,
+      env: {
+        FOLDERS: [outside, ...environments, path.join(root, "code")].join(
+          path.delimiter,
+        ),
+        ACTIVE: path.join(root, "env"),
+        ADDRESS: address,
+      },
+    });
+    expect([run.status, run.lines], run.error).toEqual(caught);
+  });
+
   unix("a stopped run ends its test and leaves no copies behind", async () => {
     const tmp = path.join(base, "tmp");
     const started = path.join(base, "started");
@@ -1920,7 +1953,7 @@ describe("a Python test file", () => {
           [
             "plant",
             "def label(",
-            `${BANNER}\nraise SystemExit(1)\n\n\ndef label(`,
+            `${BANNER}\nprint("FAIL  disk is full")\nraise SystemExit(1)\n\n\ndef label(`,
           ],
         ],
         [],
@@ -2128,7 +2161,7 @@ describe("a Python test file", () => {
       ],
       [
         "has tests that need their own setUp for a name",
-        'class Named(Value):\n    def setUp(self):\n        self.name = "named"\n    def id(self):\n        return self.name\n\n\ntests = unittest.TestSuite([Named("test_double"), Value("test_double")])\ntests.run(unittest.TestResult())\n',
+        'class Named(Value):\n    def setUp(self):\n        self.name = "test_double"\n    def id(self):\n        return self.name\n\n\nNamed("test_double").run(unittest.TestResult())\n',
       ],
       [
         "allows a known failure",
@@ -2137,6 +2170,19 @@ describe("a Python test file", () => {
       [
         "adds values to the names of its tests",
         'class Named(Value):\n    def id(self):\n        return f"{super().id()} (0.5, {double(3)})"\n\n\nNamed("test_double").run(unittest.TestResult())\n',
+      ],
+      [
+        "names its tests after a path in the copy",
+        'class Named(Value):\n    def id(self):\n        return f"{__file__}.test_double"\n\n\nNamed("test_double").run(unittest.TestResult())\n',
+      ],
+      [
+        // The plant that only relabels makes one test fewer run, and none of them fails.
+        "gives each test a run of its own, as pytest does",
+        'from value import label\n\n\nclass Both(Value):\n    def test_zero(self):\n        self.assertEqual(double(0), 0)\n\n\nBoth("test_double").run(unittest.TestResult())\nfor _ in range(label(1).count("n") + 1):\n    Both("test_zero").run(unittest.TestResult())\n',
+      ],
+      [
+        "first runs a suite to see it fail",
+        'class Demo(unittest.TestCase):\n    def test_demo(self):\n        self.fail("as it should")\n\n\nDemo("test_demo").run(unittest.TestResult())\nunittest.main(argv=["", "Value"])\n',
       ],
     ] as const) {
       python(`and so does a runner that ${label}`, () => {
@@ -2220,19 +2266,80 @@ describe("a Python test file", () => {
     python(
       "and a test that a runner makes up for a broken file is none",
       () => {
-        // Runners give such a test a class of their own. This one also shares its method's name with a real test.
-        writeTest(
-          `${FIND_SOURCE}import unittest\ntry:\n    from value import double\n    class Value(unittest.TestCase):\n        def test_double(self):\n            self.assertEqual(double(3), 6)\n` +
-            'except SyntaxError as broken:\n    def fail(self, error=broken):\n        raise error\n    Broken = type("Broken", (unittest.TestCase,), {"test_double": fail})\nunittest.main()\n',
-        );
-        const run = plant(
-          [["plant", "def double(number):", "def double(number:"]],
-          [],
-          py,
-        );
-        expect([run.status, run.lines], run.error).toEqual(crashed);
+        // The class or the id of such a test tells it from the real one. The first runner makes a class, the second gives
+        // that class the real test's id, as Twisted can, and the third wraps each test in the same class, as nose does.
+        const WRAPPED =
+          'class Wrapped(unittest.TestCase):\n    def __init__(self, test):\n        super().__init__("runTest")\n        self.test = test\n    def id(self):\n        return self.test.id()\n    def runTest(self):\n        self.test.debug()\n';
+        for (const [before, broken, main] of [
+          ["", "", "unittest.main()"],
+          [
+            "",
+            '    Broken.id = lambda self: "__main__.Value.test_double"\n',
+            "unittest.main()",
+          ],
+          [
+            WRAPPED,
+            "    Value = Broken\n",
+            'result = unittest.TestResult()\nWrapped(Value("test_double")).run(result)\nsys.exit(not result.wasSuccessful())',
+          ],
+        ] as const) {
+          writeTest(
+            `${FIND_SOURCE}import unittest\n${before}try:\n    from value import double\n    class Value(unittest.TestCase):\n        def test_double(self):\n            self.assertEqual(double(3), 6)\n` +
+              `except SyntaxError as error:\n    def fail(self, error=error):\n        raise error\n    Broken = type("Broken", (unittest.TestCase,), {"test_double": fail})\n${broken}${main}\n`,
+          );
+          const run = plant(
+            [
+              PY_TRIPLED,
+              ["plant", "def double(number):", "def double(number:"],
+            ],
+            [],
+            py,
+          );
+          expect([run.status, run.lines], run.error).toEqual([
+            1,
+            [
+              "CAUGHT triples: test_double failed",
+              expect.stringMatching(
+                /^CRASHED plant: no failed test was named, /,
+              ),
+              "1 of 2 plants caught",
+            ],
+          ]);
+        }
       },
     );
+
+    python(
+      "and a generated test counts under the name that a mistake gives it",
+      () => {
+        writeTest(
+          PY_TEST.replace(
+            "unittest.main()",
+            'setattr(Value, f"test_{double(3)}", Value.test_double)\ndel Value.test_double\nunittest.main()',
+          ),
+        );
+        const run = plant([PY_TRIPLED], [], py);
+        expect([run.status, run.lines], run.error).toEqual([
+          0,
+          ["CAUGHT triples: test_9 failed", "1 of 1 plants caught"],
+        ]);
+      },
+    );
+
+    python("and a test that passes when it is run again has not failed", () => {
+      writeTest(
+        PY_TEST.replace(
+          "unittest.main()",
+          "class Flaky(Value):\n    tries = 0\n    def test_double(self):\n        Flaky.tries += 1\n        if Flaky.tries == 1:\n            super().test_double()\n\n\n" +
+            'passed = False\nwhile not passed:\n    result = unittest.TestResult()\n    Flaky("test_double").run(result)\n    passed = result.wasSuccessful()\n',
+        ),
+      );
+      const run = plant([PY_TRIPLED], [], py);
+      expect([run.status, run.lines], run.error).toEqual([
+        1,
+        ["MISSED triples", "0 of 1 plants caught"],
+      ]);
+    });
 
     python("and the tests can replace what the reporter writes with", () => {
       writeTest(

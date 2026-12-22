@@ -45,9 +45,10 @@ other file, what TEST itself imports decides how it runs. A file that imports \`
 otherwise. A file that imports \`bun:test\`, or none of these, runs as \`bun test TEST\` when its name is \`*.test.*\`,
 \`*_test.*\`, \`*.spec.*\` or \`*_spec.*\`, and as \`bun TEST\` otherwise. TEST must find SOURCE by a path relative to itself.
 NO_COLOR is set and FORCE_COLOR and PYTHON_COLORS are removed, so the output stays plain. VP_VERSION, which \`vp\` sets,
-is removed, because Oxlint ignores .oxlintrc.json when it is there. PWD and every other variable that holds one path
-under ROOT point into the copy. A value that Bun loads from .env stays as it is, so an absolute path there still names
-the original file.
+is removed, because Oxlint ignores .oxlintrc.json when it is there. PWD points into the copy, and so does each path under
+ROOT in another variable that holds a path or a list of paths, such as PATH. A path in a Python virtual environment
+stays as it is, because no copy holds it. So does a value that Bun loads from .env, so an absolute path there still
+names the original file.
 Everything after \`--\` is passed to TEST as its arguments. In each of them, \`{fresh}\` becomes the path of a folder that
 does not exist yet, a new one for each run, for a TEST that writes its results to a folder it must create itself. The
 folder goes when its run ends.
@@ -78,9 +79,10 @@ passed. A CAUGHT line names the tests that failed. For \`bun test\`, those are i
 prints for a beforeAll or afterAll hook. For Vitest, they are the tests of TEST that it reports as failed to a reporter
 which the tool adds. That one and Vitest's default reporter replace those in your configuration. For a Python file that
 runs unittest, they are the tests that unittest reports as failed, among them one that was expected to fail and passed.
-Such a test counts only when the unchanged copy ran it too, because a runner makes up a failed test for a file that it
-can't load. For any other file, they are the lines that it prints as \`FAIL\`, two spaces and the check's name, which
-ends at the next two spaces, and the \`(fail) name\` lines of a \`bun test\` that it runs, when Bun counts a failed test.
+Such a test counts only when the unchanged copy ran a test of the same class, because a runner makes up a failed test
+for a file that it can't load. For any other file, they are the lines that it prints as \`FAIL\`, two spaces and the
+check's name, which ends at the next two spaces, and the \`(fail) name\` lines of a \`bun test\` that it runs, when Bun
+counts a failed test.
 The tool can't see the tests of a unittest that TEST starts as another process, so such a TEST has to print those FAIL
 lines itself. A name that the unchanged copy also printed does not count. Check that those are the tests of the planted
 behaviour. A run that fails but names no failed test, as a plant that stops the file from loading does, or a \`bun test\`
@@ -186,23 +188,27 @@ const script: Runner = {
 // unittest's own ways in is watched. A run is reported as failed when it starts, with each test that starts or fails,
 // and with its verdict when it ends, so one that the code ends early has not passed. A run inside a test is that test's
 // business. A runner's own result object may have no verdict, and what it is told of may have no `id`, but neither may
-// break the run. The report's own functions are taken before TEST can replace them.
+// break the run. An id can hold the path of the copy, so the random end of its folder's name goes, and a test has the
+// same id in each copy. The report's own functions are taken before TEST can replace them.
 const PYTHON_REPORTER = `
 import os, runpy, sys, unittest
 from json import dumps
 from os import write
 
 report = os.open(__file__[:-3], os.O_APPEND | os.O_CREAT | os.O_WRONLY)
+random = os.path.dirname(__file__)[-6:]
 running = False
 
 def tell(passed, started=[], failed=[]):
     write(report, (dumps({"passed": passed, "started": started, "failed": failed}) + "\\n").encode())
 
-def id_of(test):
+def describe(test):
+    kind = type(test)
     try:
-        return str(test.id())
+        id = str(test.id())
     except Exception:
-        return type(test).__qualname__
+        id = kind.__qualname__
+    return [text.replace(random, "") for text in (f"{kind.__module__}.{kind.__qualname__}", id)]
 
 def after(note, call):
     def both(*args, **kwargs):
@@ -218,13 +224,13 @@ def watch(owner, method):
             return original(self, result, *args, **kwargs)
         bad = False
         def started(test):
-            tell(False, started=[id_of(test)])
+            tell(False, started=[describe(test)])
         def failed(test, *details):
             nonlocal bad
             # A subtest that passes is told with None as its error.
             if details[-1:] != (None,):
                 bad = True
-                tell(False, failed=[id_of(test)])
+                tell(False, failed=[describe(test)])
         notes = {"startTest": started, "addUnexpectedSuccess": failed, "addSubTest": failed, "addFailure": failed, "addError": failed}
         calls = {name: getattr(result, name) for name in notes if hasattr(result, name)}
         for name, call in calls.items():
@@ -247,12 +253,14 @@ watch(unittest.TestCase, "run")
 del sys.argv[0]
 runpy.run_path(os.path.abspath(sys.argv[0]), run_name="__main__")
 `;
+// A test's Python class and its id.
+const UnittestTest = Schema.Tuple([Schema.String, Schema.String]);
 const unittestLine = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
       passed: Schema.Boolean,
-      started: Schema.Array(Schema.String),
-      failed: Schema.Array(Schema.String),
+      started: Schema.Array(UnittestTest),
+      failed: Schema.Array(UnittestTest),
     }),
   ),
   { onExcessProperty: "error" },
@@ -260,8 +268,16 @@ const unittestLine = Schema.decodeUnknownOption(
 const unittestLines = ({ report }: RunResult) =>
   splitLines(report).flatMap((line) => Option.toArray(unittestLine(line)));
 
-// The id of a test without the values that a subtest or a parameter adds, such as "test_value.Value.test_double".
-const testId = (id: string) => id.replace(/[\s(].*/s, "");
+// The name of a test's method and what comes before it, without the values that a subtest or a parameter adds. The id
+// "test_value.Value.test_double (number=3)" gives "test_double" and "test_value.Value".
+const nameParts = (id: string) => {
+  const parts = id.replace(/[\s(].*/s, "").split(".");
+  return { name: parts.at(-1) ?? id, before: parts.slice(0, -1).join(".") };
+};
+// What the tests of one class share. A runner can wrap each test in a class of its own, and then the id tells them
+// apart. A runner can also give a made-up test the id of a real one, and then the class does.
+const kindOf = ([type, id]: typeof UnittestTest.Type) =>
+  `${type} ${nameParts(id).before}`;
 // How unittest reports a fixture that fails, such as "setUpClass (test_value.Value)". It is no test of its own.
 const FIXTURE = /^(?:setUp|tearDown)(?:Class|Module) \(/;
 
@@ -286,20 +302,26 @@ const python: Runner = {
   read: (run, unchanged) => {
     const { output, status } = run;
     const lines = unittestLines(run);
-    // `unittest.main(exit=False)` exits 0 when a test fails. The code can run a suite of its own before the tests, so the
-    // last run counts.
-    const passed = lines.at(-1)?.passed ?? true;
-    // A runner makes up a failed test for a file that it can't load. The unchanged copy, which loads, never ran that one.
-    const real = new Set(
-      unittestLines(unchanged).flatMap(({ started }) => started.map(testId)),
-    );
+    const before = unittestLines(unchanged);
+    // A runner makes up a failed test for a file that it can't load. The unchanged copy, which loads, ran no test of that
+    // class. A mistake can change the name of a generated test, so the name itself doesn't have to be the same.
+    const real = new Set(before.flatMap(({ started }) => started.map(kindOf)));
     const failed = lines
       .flatMap((line) => line.failed)
-      .filter((id) => real.has(testId(id)) || FIXTURE.test(id))
-      .map((id) => testId(id).split(".").at(-1) ?? id);
+      .filter((test) => real.has(kindOf(test)) || FIXTURE.test(test[1]))
+      .map(([, id]) => nameParts(id).name);
+    // A file can exit 0 when a test fails, as with `unittest.main(exit=False)`. Its last run then has to pass. pytest
+    // gives each test a run of its own, so after a failed test as many runs have to pass as in the unchanged copy. That
+    // allows for a test that passes when it is run again, and for a suite that the code runs to see it fail.
+    const passes = (all: typeof lines) =>
+      all.filter((line) => line.passed).length;
+    const passed =
+      (lines.at(-1)?.passed ?? true) &&
+      (failed.length === 0 || passes(lines) >= passes(before));
     return {
       passed: Option.contains(status, 0) && passed,
-      failed: lines.length > 0 ? unique(failed) : printedFailures(output),
+      // The unchanged copy shows whether the file runs unittest, because a mistake can end the file before it starts.
+      failed: before.length > 0 ? unique(failed) : printedFailures(output),
       finished: true,
       // An error in setUpClass runs no test either. Python 3.12 and later exit 5 when no test ran.
       empty:
@@ -738,8 +760,17 @@ const writePlantedFile = (copy: string, relPath: string, text: string) => {
   fs.writeFileSync(targetReal, text);
 };
 
-// TEST's environment, with plain output. A variable that holds a path under ROOT, as PWD and npm's do, points into the
-// copy instead, so that a TEST that writes there leaves the original alone. VP_VERSION goes, because a tool that `vp`
+// Whether a file is in a Python virtual environment in ROOT. The copies hold none.
+const inEnvironment = (file: string, root: string): boolean =>
+  file !== root &&
+  isUnder(file, root) &&
+  (path.basename(file) === ".venv" ||
+    fs.existsSync(path.join(file, "pyvenv.cfg")) ||
+    inEnvironment(path.dirname(file), root));
+
+// TEST's environment, with plain output. A path under ROOT in a variable, as in PWD and npm's, points into the copy
+// instead, so that a TEST that writes there leaves the original alone. PATH and others hold a list of paths. One in a
+// virtual environment stays, so that TEST finds the programs of an active one. VP_VERSION goes, because a tool that `vp`
 // started passes it on and Oxlint then ignores .oxlintrc.json.
 const testEnvironment = (
   environment: Machine["Service"]["environment"],
@@ -747,19 +778,26 @@ const testEnvironment = (
   copy: string,
   folder: string,
 ) => {
-  const moved = Object.entries(environment).map(([name, value]) => {
-    if (value === undefined || !path.isAbsolute(value)) {
-      return [name, value] as const;
+  const move = (value: string) => {
+    if (!path.isAbsolute(value)) {
+      return value;
     }
     const real = resolved(value);
     const slash = value.endsWith(path.sep) ? path.sep : "";
-    return [
-      name,
-      isUnder(real, root)
-        ? path.join(copy, path.relative(root, real), slash)
-        : value,
-    ] as const;
-  });
+    return isUnder(real, root) && !inEnvironment(real, root)
+      ? path.join(copy, path.relative(root, real), slash)
+      : value;
+  };
+  const moved = Object.entries(environment).map(
+    ([name, value]) =>
+      [
+        name,
+        // Text such as `sqlite:////project/data.db` holds a colon and is no list.
+        value !== undefined && path.isAbsolute(value)
+          ? value.split(path.delimiter).map(move).join(path.delimiter)
+          : value,
+      ] as const,
+  );
   const result: Record<string, string | undefined> = {
     ...Object.fromEntries(moved),
     PWD: folder,
