@@ -117,7 +117,7 @@ Check that the tests named after `CAUGHT` are the ones that cover the planted mi
 
 The tool runs the unchanged copy first, and again at the end if it caught a mistake. If that last run fails, something other than a mistake made a test fail, so the tool gives no score.
 
-The exit code is 0 when every mistake was caught and 1 when one wasn't. It is 2 when the arguments are wrong, or when the unchanged code fails its tests or none of them runs.
+The exit code is 0 when every mistake was caught and 1 when one wasn't. It is 2 when the arguments are wrong, when the run of the unchanged code fails, or when it runs no test.
 
 ## Limits
 
@@ -125,12 +125,13 @@ The exit code is 0 when every mistake was caught and 1 when one wasn't. It is 2 
 - Vitest uses your configuration, except that the tool replaces its reporters. The copies hold your `node_modules` with Vitest's caches, so a run doesn't change the originals.
 - Vitest loads a file whose import names an export that is missing. A mistake that removes an export is then `CAUGHT` by the tests that use it, while `bun test` can't load the file and the mistake is `CRASHED`. Vitest also turns `process.exit` inside a test into a failed test, so that mistake is `CAUGHT` too.
 - The copies leave out `.git`, `__pycache__` and Python virtual environments. Use `--keep-git` when a test needs the repository's history.
-- The tool doesn't run pytest. When your file starts pytest itself, the tool sees only the tests in `unittest.TestCase` classes, and no failing `setUpClass`.
-- A Python test runs with the `python3` on your `PATH`, so activate a virtual environment first if the test needs its packages. The test then uses the environment itself and not a copy, also when it installs a package. If your project is installed there in editable mode, a test without the `sys.path` line above imports the original code instead of the copy, and every mistake is `MISSED`.
+- The tool doesn't run pytest. When your file starts pytest itself, the tool sees only the tests in `unittest.TestCase` classes, but not those in Twisted's own `TestCase`, and no failing `setUpClass`. Pass pytest's exit code on, as in `sys.exit(pytest.main([__file__]))`. Without it, the tool can't stop when a test already fails without a mistake.
+- A Python test runs with the `python3` on your `PATH`, so activate a virtual environment first if the test needs its packages. The test then uses the environment itself and not a copy, also when it installs a package.
+- If your project is installed in that environment in editable mode, a process that doesn't find the copy first imports the original code, and every mistake is `MISSED`. This happens to a test without the `sys.path` line above, and to a command of your project that a test starts. For such a command, set `PYTHONPATH` to the folder that holds your code, and the tool points it into the copy.
 - unittest counts a test as run when a decorator or `skipTest` skips it. A Python file whose tests are all skipped that way doesn't stop the tool, and every mistake is `MISSED`.
-- If a mistake changes the name of a generated unittest class, its tests are new ones, so their failures don't count as caught.
+- If a mistake changes the name of a generated unittest class, its tests are new ones, so their failures don't count as caught. The same happens when the names differ from run to run, as when `parameterized_class` gets a `set`.
 - The copies hold your other files, `.env` included. They're in your temporary folder, and the tool deletes them when it ends or you press Ctrl-C.
-- A test changes only its copy when it writes inside `ROOT` through a relative path or a variable such as `PWD`. A test that writes to an absolute path from your code, your tests or `.env` changes the original file, and so does one that uses a URL such as `file:/...`.
+- A test changes only its copy when it writes inside `ROOT` through a relative path or a variable such as `PWD`. A test that writes to an absolute path from your code, your tests or `.env` changes the original file, and so does one that uses a URL such as `file:///...`.
 - Every run shares what is outside `ROOT`, such as a database. If a test fails before it cleans up there, what it leaves can make the next result wrong. The last run of the unchanged copy notices this only when the leftovers make a test fail.
 - An absolute symlink, or one that leads out of `ROOT`, stops the run. In a workspace, use the workspace's folder as `ROOT`.
 - A planted mistake can make a test loop and allocate for ever. The tool checks the memory of each run five times a second, so a run can pass the limit for a moment. It doesn't count a process in a process group of its own, such as one started with `detached: true`.

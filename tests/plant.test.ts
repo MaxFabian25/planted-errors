@@ -692,6 +692,33 @@ describe("the folder and variables a test gets", () => {
     }
   });
 
+  test("and so does one in a ROOT that looks like a list or a virtual environment", () => {
+    const listed = path.join(base, `a${path.delimiter}b`);
+    fs.renameSync(root, listed);
+    root = listed;
+    const data = path.join(root, "code/data.txt");
+    fs.writeFileSync(data, "mine");
+    fs.writeFileSync(
+      path.join(root, "code/value.test.ts"),
+      TEST.replace(
+        "  expect(",
+        '  require("node:fs").writeFileSync(process.env["DATA"] ?? "", "test");\n  expect(',
+      ),
+    );
+    const run = plant([TRIPLED], [root], { env: { DATA: data } });
+    expect([run.status, run.lines], run.error).toEqual(caught);
+    expect(fs.readFileSync(data, "utf8")).toBe("mine");
+
+    const environment = path.join(base, "environment");
+    fs.renameSync(root, environment);
+    root = environment;
+    fs.writeFileSync(path.join(root, "pyvenv.cfg"), "");
+    const file = path.join(root, "code/data.txt");
+    const again = plant([TRIPLED], [root], { env: { DATA: file } });
+    expect([again.status, again.lines], again.error).toEqual(caught);
+    expect(fs.readFileSync(file, "utf8")).toBe("mine");
+  });
+
   test("a list of paths points into the copy, but not into a virtual environment that no copy holds", () => {
     const outside = path.join(base, "outside");
     const environments = [
@@ -702,27 +729,29 @@ describe("the folder and variables a test gets", () => {
       fs.mkdirSync(folder, { recursive: true });
     }
     fs.writeFileSync(path.join(root, "env/pyvenv.cfg"), "");
-    const address = `sqlite:${path.join(root, "data.db")}`;
-    fs.writeFileSync(
-      path.join(root, "code/value.test.ts"),
-      TEST.replace(
-        "  expect(",
-        '  const [code = "", ...rest] = (process.env["FOLDERS"] ?? "").split(require("node:path").delimiter).reverse();\n' +
-          '  expect(require("node:fs").realpathSync(code)).toBe(require("node:path").resolve("code"));\n' +
-          `  expect([...rest, process.env["ACTIVE"], process.env["ADDRESS"]]).toEqual(${JSON.stringify([...environments.toReversed(), outside, path.join(root, "env"), address])});\n  expect(`,
-      ),
-    );
-    const run = plant([TRIPLED], [root], {
-      cwd: root,
-      env: {
-        FOLDERS: [outside, ...environments, path.join(root, "code")].join(
-          path.delimiter,
+    const address = `sqlite:///${path.join(root, "data.db")}`;
+    // `export PYTHONPATH=$PYTHONPATH:$PWD` makes a list that starts with an empty entry.
+    for (const first of ["", "src", outside]) {
+      const kept = [first, outside, ...environments];
+      fs.writeFileSync(
+        path.join(root, "code/value.test.ts"),
+        TEST.replace(
+          "  expect(",
+          '  const folders = (process.env["FOLDERS"] ?? "").split(require("node:path").delimiter);\n' +
+            '  expect(require("node:fs").realpathSync(folders.pop() ?? "")).toBe(require("node:path").resolve("code"));\n' +
+            `  expect([folders, process.env["ACTIVE"], process.env["ADDRESS"]]).toEqual(${JSON.stringify([kept, path.join(root, "env"), address])});\n  expect(`,
         ),
-        ACTIVE: path.join(root, "env"),
-        ADDRESS: address,
-      },
-    });
-    expect([run.status, run.lines], run.error).toEqual(caught);
+      );
+      const run = plant([TRIPLED], [root], {
+        cwd: root,
+        env: {
+          FOLDERS: [...kept, path.join(root, "code")].join(path.delimiter),
+          ACTIVE: path.join(root, "env"),
+          ADDRESS: address,
+        },
+      });
+      expect([run.status, run.lines], run.error).toEqual(caught);
+    }
   });
 
   unix("a stopped run ends its test and leaves no copies behind", async () => {
@@ -1962,6 +1991,33 @@ describe("a Python test file", () => {
       expect([run.status, run.lines], run.error).toEqual(crashed);
     });
 
+    python(
+      "when a file exits 0 without the tests of the unchanged copy",
+      () => {
+        // The first runner makes up a failed test for a file that it can't load, and the second one passes.
+        fs.writeFileSync(
+          path.join(root, "code/test_inner.py"),
+          PY_TEST.replace("unittest.main()\n", ""),
+        );
+        writeTest(
+          `${FIND_SOURCE}import unittest\n\n\nclass Other(unittest.TestCase):\n    def test_other(self):\n        pass\n\n\ninner = unittest.defaultTestLoader.loadTestsFromName("test_inner")\nunittest.TextTestRunner().run(inner)\nunittest.main(exit=False)\n`,
+        );
+        const broken = plant(
+          [["plant", "def double(", "def double((("]],
+          [],
+          py,
+        );
+        expect([broken.status, broken.lines], broken.error).toEqual(crashed);
+        writeTest(PY_TEST);
+        const ended = plant(
+          [["plant", "def label(", "raise SystemExit(0)\n\n\ndef label("]],
+          [],
+          py,
+        );
+        expect([ended.status, ended.lines], ended.error).toEqual(crashed);
+      },
+    );
+
     python("when a later step of the file fails", () => {
       writeTest(
         `${PY_TEST.replace("unittest.main()", "unittest.main(exit=False)")}import value\nif not hasattr(value, "label"):\n    ${BANNER}\n    sys.exit(1)\n`,
@@ -2167,9 +2223,20 @@ describe("a Python test file", () => {
         "allows a known failure",
         'class Known(Value):\n    def test_known(self):\n        self.fail("known")\n\n\nclass Own(unittest.TestResult):\n    def addFailure(self, test, error):\n        if "test_known" not in test.id():\n            super().addFailure(test, error)\n\n\nunittest.defaultTestLoader.loadTestsFromTestCase(Known).run(Own())\n',
       ],
+      ...[
+        " (0.5, {double(3)})",
+        "(0.5, {double(3)})",
+        "[0.5, {double(3)}]",
+      ].map(
+        (values) =>
+          [
+            `names its tests such as "test_double${values}"`,
+            `class Named(Value):\n    def id(self):\n        return f"{super().id()}${values}"\n\n\nNamed("test_double").run(unittest.TestResult())\n`,
+          ] as const,
+      ),
       [
-        "adds values to the names of its tests",
-        'class Named(Value):\n    def id(self):\n        return f"{super().id()} (0.5, {double(3)})"\n\n\nNamed("test_double").run(unittest.TestResult())\n',
+        "calls a test that has a run of its own",
+        'class Own(Value):\n    def run(self, result):\n        result.startTest(self)\n        if double(3) != 6:\n            result.addFailure(self, (AssertionError, AssertionError("told"), None))\n\n\nOwn("test_double")(unittest.TestResult())\n',
       ],
       [
         "names its tests after a path in the copy",

@@ -45,10 +45,10 @@ other file, what TEST itself imports decides how it runs. A file that imports \`
 otherwise. A file that imports \`bun:test\`, or none of these, runs as \`bun test TEST\` when its name is \`*.test.*\`,
 \`*_test.*\`, \`*.spec.*\` or \`*_spec.*\`, and as \`bun TEST\` otherwise. TEST must find SOURCE by a path relative to itself.
 NO_COLOR is set and FORCE_COLOR and PYTHON_COLORS are removed, so the output stays plain. VP_VERSION, which \`vp\` sets,
-is removed, because Oxlint ignores .oxlintrc.json when it is there. PWD points into the copy, and so does each path under
-ROOT in another variable that holds a path or a list of paths, such as PATH. A path in a Python virtual environment
-stays as it is, because no copy holds it. So does a value that Bun loads from .env, so an absolute path there still
-names the original file.
+is removed, because Oxlint ignores .oxlintrc.json when it is there. PWD points into the copy, and so does each absolute
+path under ROOT in another variable that holds a path or a list of paths, such as PATH. A path in a Python virtual
+environment stays as it is, because no copy holds it. So does a value that Bun loads from .env, so an absolute path there
+still names the original file.
 Everything after \`--\` is passed to TEST as its arguments. In each of them, \`{fresh}\` becomes the path of a folder that
 does not exist yet, a new one for each run, for a TEST that writes its results to a folder it must create itself. The
 folder goes when its run ends.
@@ -184,9 +184,9 @@ const script: Runner = {
 
 // Runs a Python TEST as `python3 TEST` would and reports each unittest run in it, because the code under test can print
 // anything that unittest prints. Every runner hands a result object to a suite or a test, which tells it what happens,
-// so the reporter listens there. A suite can have a `run` of its own, and a file can call `run` itself, so each of
-// unittest's own ways in is watched. A run is reported as failed when it starts, with each test that starts or fails,
-// and with its verdict when it ends, so one that the code ends early has not passed. A run inside a test is that test's
+// so the reporter listens there. A suite or a test can have a `run` of its own, and a file can call `run` itself, so
+// each of unittest's own ways in is watched. It reports each test that starts or fails, as a run that has not passed, and
+// the verdict when the run ends, so one that the code ends early has not passed. A run inside a test is that test's
 // business. A runner's own result object may have no verdict, and what it is told of may have no `id`, but neither may
 // break the run. An id can hold the path of the copy, so the random end of its folder's name goes, and a test has the
 // same id in each copy. The report's own functions are taken before TEST can replace them.
@@ -236,7 +236,6 @@ def watch(owner, method):
         for name, call in calls.items():
             setattr(result, name, after(notes[name], call))
         running = True
-        tell(False)
         try:
             returned = original(self, result, *args, **kwargs)
             tell(bool(getattr(result, "wasSuccessful", lambda: not bad)()))
@@ -249,6 +248,7 @@ def watch(owner, method):
 
 watch(unittest.BaseTestSuite, "__call__")
 watch(unittest.TestSuite, "run")
+watch(unittest.TestCase, "__call__")
 watch(unittest.TestCase, "run")
 del sys.argv[0]
 runpy.run_path(os.path.abspath(sys.argv[0]), run_name="__main__")
@@ -271,7 +271,7 @@ const unittestLines = ({ report }: RunResult) =>
 // The name of a test's method and what comes before it, without the values that a subtest or a parameter adds. The id
 // "test_value.Value.test_double (number=3)" gives "test_double" and "test_value.Value".
 const nameParts = (id: string) => {
-  const parts = id.replace(/[\s(].*/s, "").split(".");
+  const parts = id.replace(/[\s([].*/s, "").split(".");
   return { name: parts.at(-1) ?? id, before: parts.slice(0, -1).join(".") };
 };
 // What the tests of one class share. A runner can wrap each test in a class of its own, and then the id tells them
@@ -311,13 +311,16 @@ const python: Runner = {
       .filter((test) => real.has(kindOf(test)) || FIXTURE.test(test[1]))
       .map(([, id]) => nameParts(id).name);
     // A file can exit 0 when a test fails, as with `unittest.main(exit=False)`. Its last run then has to pass. pytest
-    // gives each test a run of its own, so after a failed test as many runs have to pass as in the unchanged copy. That
-    // allows for a test that passes when it is run again, and for a suite that the code runs to see it fail.
+    // gives each test a run of its own, so when a test failed or a class is missing, as many runs have to pass as in the
+    // unchanged copy. That allows for a test that passes when it is run again, and for a suite that the code runs to see
+    // it fail.
     const passes = (all: typeof lines) =>
       all.filter((line) => line.passed).length;
+    const ran = new Set(lines.flatMap(({ started }) => started.map(kindOf)));
     const passed =
       (lines.at(-1)?.passed ?? true) &&
-      (failed.length === 0 || passes(lines) >= passes(before));
+      ((failed.length === 0 && ran.isSupersetOf(real)) ||
+        passes(lines) >= passes(before));
     return {
       passed: Option.contains(status, 0) && passed,
       // The unchanged copy shows whether the file runs unittest, because a mistake can end the file before it starts.
@@ -769,34 +772,33 @@ const inEnvironment = (file: string, root: string): boolean =>
     inEnvironment(path.dirname(file), root));
 
 // TEST's environment, with plain output. A path under ROOT in a variable, as in PWD and npm's, points into the copy
-// instead, so that a TEST that writes there leaves the original alone. PATH and others hold a list of paths. One in a
-// virtual environment stays, so that TEST finds the programs of an active one. VP_VERSION goes, because a tool that `vp`
-// started passes it on and Oxlint then ignores .oxlintrc.json.
+// instead, so that a TEST that writes there leaves the original alone. PATH and others hold a list, which can start with
+// an empty or a relative entry, so each absolute path in a value moves. One in a virtual environment stays, so that TEST
+// finds the programs of an active one. VP_VERSION goes, because a tool that `vp` started passes it on and Oxlint then
+// ignores .oxlintrc.json.
 const testEnvironment = (
   environment: Machine["Service"]["environment"],
   root: string,
   copy: string,
   folder: string,
 ) => {
-  const move = (value: string) => {
-    if (!path.isAbsolute(value)) {
-      return value;
+  const move = (part: string, index: number) => {
+    // What follows the colon in a URL such as `http://project/` is no path.
+    if (!path.isAbsolute(part) || (index > 0 && part.startsWith("//"))) {
+      return part;
     }
-    const real = resolved(value);
-    const slash = value.endsWith(path.sep) ? path.sep : "";
+    const real = resolved(part);
+    const slash = part.endsWith(path.sep) ? path.sep : "";
     return isUnder(real, root) && !inEnvironment(real, root)
       ? path.join(copy, path.relative(root, real), slash)
-      : value;
+      : part;
   };
+  // No list can hold a path under a ROOT whose own name holds the separator.
+  const parts = (value: string) =>
+    root.includes(path.delimiter) ? [value] : value.split(path.delimiter);
   const moved = Object.entries(environment).map(
     ([name, value]) =>
-      [
-        name,
-        // Text such as `sqlite:////project/data.db` holds a colon and is no list.
-        value !== undefined && path.isAbsolute(value)
-          ? value.split(path.delimiter).map(move).join(path.delimiter)
-          : value,
-      ] as const,
+      [name, value && parts(value).map(move).join(path.delimiter)] as const,
   );
   const result: Record<string, string | undefined> = {
     ...Object.fromEntries(moved),
