@@ -2099,6 +2099,8 @@ describe("a Python test file", () => {
     // None of these uses unittest's own runner, and none sets an exit code.
     const TESTS =
       "tests = unittest.defaultTestLoader.loadTestsFromTestCase(Value)\n";
+    const OWN_RESULT =
+      "class Own:\n    shouldStop = False\n    failed = 0\n    def startTest(self, test): pass\n    def stopTest(self, test): pass\n    def addSuccess(self, test): pass\n    def addFailure(self, test, error): self.failed += 1\n";
     for (const [label, main] of [
       [
         "calls the suite and keeps objects of its own",
@@ -2114,7 +2116,27 @@ describe("a Python test file", () => {
       ],
       [
         "has a result that isn't unittest's",
-        `class Own:\n    shouldStop = False\n    failed = 0\n    def startTest(self, test): pass\n    def stopTest(self, test): pass\n    def addSuccess(self, test): pass\n    def addFailure(self, test, error): self.failed += 1\n    def wasSuccessful(self): return self.failed == 0\n\n\n${TESTS}tests.run(Own())\n`,
+        `${OWN_RESULT}    def wasSuccessful(self): return self.failed == 0\n\n\n${TESTS}tests.run(Own())\n`,
+      ],
+      [
+        "has a result without a verdict",
+        `${OWN_RESULT}\n\n${TESTS}tests.run(Own())\n`,
+      ],
+      [
+        "reports a suite as failed",
+        `${OWN_RESULT}\n\nclass Prepared(unittest.TestSuite):\n    def run(self, result):\n        if double(3) != 6:\n            result.addFailure(self, "not ready")\n        return super().run(result)\n\n\nPrepared([Value("test_double")])(Own())\n`,
+      ],
+      [
+        "has tests that need their own setUp for a name",
+        'class Named(Value):\n    def setUp(self):\n        self.name = "named"\n    def id(self):\n        return self.name\n\n\ntests = unittest.TestSuite([Named("test_double"), Value("test_double")])\ntests.run(unittest.TestResult())\n',
+      ],
+      [
+        "allows a known failure",
+        'class Known(Value):\n    def test_known(self):\n        self.fail("known")\n\n\nclass Own(unittest.TestResult):\n    def addFailure(self, test, error):\n        if "test_known" not in test.id():\n            super().addFailure(test, error)\n\n\nunittest.defaultTestLoader.loadTestsFromTestCase(Known).run(Own())\n',
+      ],
+      [
+        "adds values to the names of its tests",
+        'class Named(Value):\n    def id(self):\n        return f"{super().id()} (0.5, {double(3)})"\n\n\nNamed("test_double").run(unittest.TestResult())\n',
       ],
     ] as const) {
       python(`and so does a runner that ${label}`, () => {
@@ -2136,22 +2158,32 @@ describe("a Python test file", () => {
     }
 
     python(
-      "and a failed setUpClass counts when the file runs its suite",
+      "and a failed setUpClass or tearDownModule counts when the file runs its suite",
       () => {
-        writeTest(
-          PY_TEST.replace(
+        for (const [name, from, to] of [
+          [
+            "setUpClass",
             "    def test_double",
             "    @classmethod\n    def setUpClass(cls):\n        cls.six = {6: 6}[double(3)]\n\n    def test_double",
-          ).replace(
-            "unittest.main()",
-            `${TESTS}tests.run(unittest.TestResult())`,
-          ),
-        );
-        const run = plant([PY_TRIPLED], [], py);
-        expect([run.status, run.lines], run.error).toEqual([
-          0,
-          ["CAUGHT triples: setUpClass failed", "1 of 1 plants caught"],
-        ]);
+          ],
+          [
+            "tearDownModule",
+            "        self.assertEqual(double(3), 6)\n",
+            "        self.assertTrue(double(3))\n\n\ndef tearDownModule():\n    {6: 6}[double(3)]\n",
+          ],
+        ] as const) {
+          writeTest(
+            PY_TEST.replace(from, () => to).replace(
+              "unittest.main()",
+              `${TESTS}tests.run(unittest.TestResult())`,
+            ),
+          );
+          const run = plant([PY_TRIPLED], [], py);
+          expect([run.status, run.lines], run.error).toEqual([
+            0,
+            [`CAUGHT triples: ${name} failed`, "1 of 1 plants caught"],
+          ]);
+        }
       },
     );
 
@@ -2185,19 +2217,22 @@ describe("a Python test file", () => {
       ]);
     });
 
-    python("and a test that nose2 makes up for a broken file is none", () => {
-      // nose2 gives such a test a class of its own, made in its loader.
-      writeTest(
-        `${FIND_SOURCE}import unittest\ntry:\n    import value\nexcept SyntaxError as broken:\n    def fail(self, error=broken):\n        raise error\n` +
-          '    Made = type("ModuleImportFailure", (unittest.TestCase,), {"value": fail, "__module__": "nose2.loader"})\n    unittest.TextTestRunner().run(Made("value"))\n    sys.exit(1)\nprint("loaded")\n',
-      );
-      const run = plant(
-        [["plant", "def double(number):", "def double(number:"]],
-        [],
-        py,
-      );
-      expect([run.status, run.lines], run.error).toEqual(crashed);
-    });
+    python(
+      "and a test that a runner makes up for a broken file is none",
+      () => {
+        // Runners give such a test a class of their own. This one also shares its method's name with a real test.
+        writeTest(
+          `${FIND_SOURCE}import unittest\ntry:\n    from value import double\n    class Value(unittest.TestCase):\n        def test_double(self):\n            self.assertEqual(double(3), 6)\n` +
+            'except SyntaxError as broken:\n    def fail(self, error=broken):\n        raise error\n    Broken = type("Broken", (unittest.TestCase,), {"test_double": fail})\nunittest.main()\n',
+        );
+        const run = plant(
+          [["plant", "def double(number):", "def double(number:"]],
+          [],
+          py,
+        );
+        expect([run.status, run.lines], run.error).toEqual(crashed);
+      },
+    );
 
     python("and the tests can replace what the reporter writes with", () => {
       writeTest(
@@ -2211,12 +2246,19 @@ describe("a Python test file", () => {
     });
 
     python("and a run that the code ends early has not passed", () => {
-      const run = plant(
-        [["plant", LOGS, "import os\n    os._exit(0)"]],
-        [],
-        py,
+      const inFixture = PY_TEST.replace(
+        "    def test_double",
+        "    @classmethod\n    def setUpClass(cls):\n        double(1)\n\n    def test_double",
       );
-      expect([run.status, run.lines], run.error).toEqual(crashed);
+      for (const test of [PY_TEST, inFixture]) {
+        writeTest(test);
+        const run = plant(
+          [["plant", LOGS, "import os\n    os._exit(0)"]],
+          [],
+          py,
+        );
+        expect([run.status, run.lines], run.error).toEqual(crashed);
+      }
     });
 
     python("and each of several runs names its own failed tests", () => {

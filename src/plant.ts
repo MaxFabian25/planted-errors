@@ -77,14 +77,15 @@ Prints CAUGHT, CRASHED, MISSED, TIMED OUT, OUT OF MEMORY or NOT APPLIED for each
 passed. A CAUGHT line names the tests that failed. For \`bun test\`, those are its \`(fail) name\` lines, without the one it
 prints for a beforeAll or afterAll hook. For Vitest, they are the tests of TEST that it reports as failed to a reporter
 which the tool adds. That one and Vitest's default reporter replace those in your configuration. For a Python file that
-runs unittest, they are the tests that unittest reports as failed, whichever runner the file uses, among them one that was
-expected to fail and passed, but not a file that doesn't load. For any other file, they are the lines that it prints as
-\`FAIL\`, two spaces and the check's name, which ends at the next two spaces, and the \`(fail) name\` lines of a
-\`bun test\` that it runs, when Bun counts a failed test. The tool can't see the tests of a unittest that TEST starts as
-another process, so such a TEST has to print those FAIL lines itself. A name that the unchanged copy also printed does
-not count. Check that those are the tests of the planted behaviour. A run that fails but names no failed test, as a
-plant that stops the file from loading does, or a \`bun test\` or Vitest run that ends before its summary, is CRASHED.
-That line gives the run's last line, or Vitest's first error outside a test, and the plant counts as not caught.
+runs unittest, they are the tests that unittest reports as failed, among them one that was expected to fail and passed.
+Such a test counts only when the unchanged copy ran it too, because a runner makes up a failed test for a file that it
+can't load. For any other file, they are the lines that it prints as \`FAIL\`, two spaces and the check's name, which
+ends at the next two spaces, and the \`(fail) name\` lines of a \`bun test\` that it runs, when Bun counts a failed test.
+The tool can't see the tests of a unittest that TEST starts as another process, so such a TEST has to print those FAIL
+lines itself. A name that the unchanged copy also printed does not count. Check that those are the tests of the planted
+behaviour. A run that fails but names no failed test, as a plant that stops the file from loading does, or a \`bun test\`
+or Vitest run that ends before its summary, is CRASHED. That line gives the run's last line, or Vitest's first error
+outside a test, and the plant counts as not caught.
 When a run ends, the tool ends the processes that the run left, except one in a process group of its own, such as one
 started with \`detached: true\`. On Windows it ends only TEST itself. Once a plant was caught, the unchanged copy runs
 again after the last plant. If it fails then, a failed test left something outside its copy or a test does not always
@@ -125,7 +126,8 @@ interface Runner {
     readonly test: string;
     readonly report: string;
   }) => ReadonlyArray<string>;
-  readonly read: (run: RunResult) => Results;
+  // `unchanged` is the unchanged copy's own run.
+  readonly read: (run: RunResult, unchanged: RunResult) => Results;
 }
 
 const unique = (names: ReadonlyArray<string>) => [...new Set(names)];
@@ -180,11 +182,11 @@ const script: Runner = {
 
 // Runs a Python TEST as `python3 TEST` would and reports each unittest run in it, because the code under test can print
 // anything that unittest prints. Every runner hands a result object to a suite or a test, which tells it what happens,
-// so the reporter listens there. A suite can have a `run` of its own, and a file can call `run` itself, so each way in
-// is watched. A run is reported as failed when it starts, with each test that fails, and with its verdict when it ends,
-// so one that the code ends early has not passed. A run inside a test is that test's business. A file that doesn't load
-// becomes a test that the loader itself makes up, but no test failed there. The report's own functions are taken before
-// TEST can replace them.
+// so the reporter listens there. A suite can have a `run` of its own, and a file can call `run` itself, so each of
+// unittest's own ways in is watched. A run is reported as failed when it starts, with each test that starts or fails,
+// and with its verdict when it ends, so one that the code ends early has not passed. A run inside a test is that test's
+// business. A runner's own result object may have no verdict, and what it is told of may have no `id`, but neither may
+// break the run. The report's own functions are taken before TEST can replace them.
 const PYTHON_REPORTER = `
 import os, runpy, sys, unittest
 from json import dumps
@@ -192,10 +194,15 @@ from os import write
 
 report = os.open(__file__[:-3], os.O_APPEND | os.O_CREAT | os.O_WRONLY)
 running = False
-LOADERS = ("unittest.loader", "nose2.loader")
 
-def tell(tests, passed, failed):
-    write(report, (dumps({"tests": tests, "passed": passed, "failed": failed}) + "\\n").encode())
+def tell(passed, started=[], failed=[]):
+    write(report, (dumps({"passed": passed, "started": started, "failed": failed}) + "\\n").encode())
+
+def id_of(test):
+    try:
+        return str(test.id())
+    except Exception:
+        return type(test).__qualname__
 
 def after(note, call):
     def both(*args, **kwargs):
@@ -209,23 +216,24 @@ def watch(owner, method):
         global running
         if running or result is None:
             return original(self, result, *args, **kwargs)
-        tests = 0
+        bad = False
         def started(test):
-            nonlocal tests
-            tests += 1
+            tell(False, started=[id_of(test)])
         def failed(test, *details):
+            nonlocal bad
             # A subtest that passes is told with None as its error.
-            if details[-1:] != (None,) and type(test).__module__ not in LOADERS:
-                tell(0, False, str(test).split()[:1])
+            if details[-1:] != (None,):
+                bad = True
+                tell(False, failed=[id_of(test)])
         notes = {"startTest": started, "addUnexpectedSuccess": failed, "addSubTest": failed, "addFailure": failed, "addError": failed}
         calls = {name: getattr(result, name) for name in notes if hasattr(result, name)}
         for name, call in calls.items():
             setattr(result, name, after(notes[name], call))
         running = True
-        tell(0, False, [])
+        tell(False)
         try:
             returned = original(self, result, *args, **kwargs)
-            tell(tests, bool(result.wasSuccessful()), [])
+            tell(bool(getattr(result, "wasSuccessful", lambda: not bad)()))
             return returned
         finally:
             running = False
@@ -239,16 +247,23 @@ watch(unittest.TestCase, "run")
 del sys.argv[0]
 runpy.run_path(os.path.abspath(sys.argv[0]), run_name="__main__")
 `;
-const unittestRun = Schema.decodeUnknownOption(
+const unittestLine = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
-      tests: Schema.Finite,
       passed: Schema.Boolean,
+      started: Schema.Array(Schema.String),
       failed: Schema.Array(Schema.String),
     }),
   ),
   { onExcessProperty: "error" },
 );
+const unittestLines = ({ report }: RunResult) =>
+  splitLines(report).flatMap((line) => Option.toArray(unittestLine(line)));
+
+// The id of a test without the values that a subtest or a parameter adds, such as "test_value.Value.test_double".
+const testId = (id: string) => id.replace(/[\s(].*/s, "");
+// How unittest reports a fixture that fails, such as "setUpClass (test_value.Value)". It is no test of its own.
+const FIXTURE = /^(?:setUp|tearDown)(?:Class|Module) \(/;
 
 // A Python file, which runs its own unittest tests or prints its own lines. The report says which, because a file can
 // import unittest for its mocks alone.
@@ -268,24 +283,28 @@ const python: Runner = {
     // Without -u, what a script printed before the tool stops it is lost.
     return [program, "-I", "-B", "-u", reporter, test];
   },
-  read: ({ output, report, status }) => {
-    const runs = splitLines(report).flatMap((line) =>
-      Option.toArray(unittestRun(line)),
-    );
+  read: (run, unchanged) => {
+    const { output, status } = run;
+    const lines = unittestLines(run);
     // `unittest.main(exit=False)` exits 0 when a test fails. The code can run a suite of its own before the tests, so the
     // last run counts.
-    const passed = runs.at(-1)?.passed ?? true;
+    const passed = lines.at(-1)?.passed ?? true;
+    // A runner makes up a failed test for a file that it can't load. The unchanged copy, which loads, never ran that one.
+    const real = new Set(
+      unittestLines(unchanged).flatMap(({ started }) => started.map(testId)),
+    );
+    const failed = lines
+      .flatMap((line) => line.failed)
+      .filter((id) => real.has(testId(id)) || FIXTURE.test(id))
+      .map((id) => testId(id).split(".").at(-1) ?? id);
     return {
       passed: Option.contains(status, 0) && passed,
-      failed:
-        runs.length > 0
-          ? unique(runs.flatMap(({ failed }) => failed))
-          : printedFailures(output),
+      failed: lines.length > 0 ? unique(failed) : printedFailures(output),
       finished: true,
       // An error in setUpClass runs no test either. Python 3.12 and later exit 5 when no test ran.
       empty:
-        runs.length > 0 &&
-        runs.every(({ tests }) => tests === 0) &&
+        lines.length > 0 &&
+        lines.every(({ started }) => started.length === 0) &&
         passed &&
         (Option.contains(status, 0) || Option.contains(status, 5)),
       last: lastLine(output),
@@ -1159,7 +1178,7 @@ export const main = (argv: ReadonlyArray<string>, program: Program) =>
         return 2;
       }
       const result = unchanged.success;
-      const baseline = runner.read(result);
+      const baseline = runner.read(result, result);
       if (baseline.empty) {
         yield* stdio.err(
           "No tests ran: check the filter, skipped tests, and whether the code exits when it is imported.\n",
@@ -1292,7 +1311,7 @@ export const main = (argv: ReadonlyArray<string>, program: Program) =>
           continue;
         }
         const { status, stopped, output } = planted.success;
-        let results = runner.read(planted.success);
+        let results = runner.read(planted.success, result);
         if (Option.isSome(stopped)) {
           const { verdict, reason } = stopped.value;
           const names = stoppedCanBeCaught ? newlyFailed(results) : [];
@@ -1319,10 +1338,10 @@ export const main = (argv: ReadonlyArray<string>, program: Program) =>
               continue;
             }
             results = {
-              ...runner.read({
-                ...planted.success,
-                output: diagnostics.join("\n"),
-              }),
+              ...runner.read(
+                { ...planted.success, output: diagnostics.join("\n") },
+                result,
+              ),
               finished: results.finished,
             };
           }
@@ -1334,7 +1353,7 @@ export const main = (argv: ReadonlyArray<string>, program: Program) =>
       if (caught > 0) {
         // Runs share what is outside their copies, so a failed test can make the next one fail too.
         const again = yield* runCopy(Option.none(), unchangedLimits);
-        const { passed, empty } = runner.read(again);
+        const { passed, empty } = runner.read(again, result);
         if (!passed || empty) {
           yield* stdio.err(
             "the unchanged copy passed before the first plant and fails after the last, so a CAUGHT line can be wrong. " +
