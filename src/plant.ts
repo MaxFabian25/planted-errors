@@ -82,9 +82,9 @@ which the tool adds. That one and Vitest's default reporter replace those in you
 runs unittest, they are the tests that unittest reports as failed, among them one that was expected to fail and passed.
 Such a test counts only when the unchanged copy ran a test of the same class, because a runner makes up a failed test
 for a file that it can't load. For a Blood file, they are the tests that fail, trap or pass Blood's own time limit in its
-report, and a plant that Blood refuses to compile is CRASHED. For any other file, they are the lines that it prints as \`FAIL\`, two spaces and the
-check's name, which ends at the next two spaces, and the \`(fail) name\` lines of a \`bun test\` that it runs, when Bun
-counts a failed test.
+report, and a plant that Blood refuses to compile or gives no verdict on is CRASHED. For any other file, they are the
+lines that it prints as \`FAIL\`, two spaces and the check's name, which ends at the next two spaces, and the
+\`(fail) name\` lines of a \`bun test\` that it runs, when Bun counts a failed test.
 The tool can't see the tests of a unittest that TEST starts as another process, so such a TEST has to print those FAIL
 lines itself. A name that the unchanged copy also printed does not count. Check that those are the tests of the planted
 behaviour. A run that fails but names no failed test, as a plant that stops the file from loading does, or a \`bun test\`
@@ -359,7 +359,7 @@ const bloodLine = Schema.decodeUnknownOption(
       choices: Schema.Array(
         Schema.Struct({
           name: Schema.String,
-          // Null for a test that the compiler refused. `stop` says how the others ended, such as "Failed" or "Timeout".
+          // Null for a test that didn't run, because the compiler refused it or `--list` only names it.
           observation: Schema.NullOr(
             Schema.Struct({ stop: Schema.String, detail: Schema.String }),
           ),
@@ -371,16 +371,23 @@ const bloodLine = Schema.decodeUnknownOption(
     }),
   ),
 );
+// How a test ends that Blood counts as failed. It gives no verdict for one that ends as "Gap" or "Drift", for example
+// because the test turned every generated input away, and puts that test among the refusals.
+const BLOOD_FAILED = new Set(["Failed", "Timeout", "Crash"]);
+// Blood's refusals when nothing is wrong but no test was picked. Any other one is an error, such as a syntax error.
+const BLOOD_UNPICKED = new Set(["no matching tests", "unknown test target"]);
 const bloodReport = ({ output }: RunResult) => {
   const report = splitLines(output)
     .flatMap((line) => Option.toArray(bloodLine(line)))
     .at(-1);
   return Option.map(Option.fromUndefinedOr(report), (found) => ({
-    tests: found.choices.length,
+    empty:
+      found.choices.every(({ observation }) => observation === null) &&
+      found.refusals.every(({ why }) => BLOOD_UNPICKED.has(why)),
     failed: found.choices.flatMap(({ name, observation }) =>
-      observation === null || observation.stop === "Complete"
-        ? []
-        : [{ name, why: observation.detail || observation.stop }],
+      observation !== null && BLOOD_FAILED.has(observation.stop)
+        ? [{ name, why: observation.detail || observation.stop }]
+        : [],
     ),
     refused: found.refusals,
   }));
@@ -406,11 +413,11 @@ const blood: Runner = {
         empty: false,
         last: lastLine(run.output),
       }),
-      onSome: ({ tests, failed, refused }) => ({
+      onSome: ({ empty, failed, refused }) => ({
         passed: Option.contains(run.status, 0),
         failed: unique(failed.map(({ name }) => name)),
         finished: true,
-        empty: tests === 0,
+        empty,
         last: splitLines(refused[0]?.why ?? "")[0] ?? "",
       }),
     }),

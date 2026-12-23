@@ -160,6 +160,72 @@ describe("a Blood test file", () => {
     },
   );
 
+  bloodTest(
+    "a mistake that leaves a test without a verdict is not caught",
+    () => {
+      // Blood draws `cents` itself, and gives no verdict when the test turns every draw away.
+      fs.appendFileSync(
+        path.join(root, "price_tests.blood"),
+        `
+test "a free page stays free" (seed: u64, mut t: std.Tape) {
+    let cents = t.pick(2)
+    t.assume(is_free(cents))
+    if is_free(cents) { assert page_count(cents) == 0 }
+}
+`,
+      );
+      const { status, lines } = plant(
+        [
+          ["nothing is free", "cents == 0", "cents > 9"],
+          ["no page at all", "/ 25 }", "/ 25 + 1 }"],
+        ],
+        { args: ["--", "-k", "a free page stays free"] },
+      );
+      expect(lines[0]).toMatch(
+        /^CRASHED nothing is free: no failed test was named, the run ended with: all \d+ case\(s\) were rejected$/,
+      );
+      expect(lines.slice(1)).toEqual([
+        "CAUGHT no page at all: price.a free page stays free failed",
+        "1 of 2 plants caught",
+      ]);
+      expect(status).toBe(1);
+    },
+  );
+
+  bloodTest(
+    "an unchanged copy that Blood can't load stops the tool with Blood's reason",
+    () => {
+      const reason = (file: string, text: string) => {
+        const before = fs.readFileSync(path.join(root, file), "utf8");
+        fs.writeFileSync(path.join(root, file), text);
+        const { status, lines, error } = plant([ROUNDS_DOWN]);
+        fs.writeFileSync(path.join(root, file), before);
+        expect([status, lines]).toEqual([2, []]);
+        expect(error).not.toContain("No tests ran");
+        return error;
+      };
+      expect(
+        reason("price_tests.blood", PRICE_TESTS.replace("== 2 }", "== 2")),
+      ).toContain("[load] rejected syntax_error");
+      expect(
+        reason("price_tests.blood", PRICE_TESTS.replace("is_free", "is_fre")),
+      ).toContain("is_fre is not bound");
+      expect(reason("package.blood", 'Package { nam: "price" }\n')).toContain(
+        "Package has no field 'nam'",
+      );
+    },
+  );
+
+  bloodTest("a run that picks or runs no test stops the tool", () => {
+    for (const args of [["-k", "no such test"], ["--list"]]) {
+      const { status, lines, error } = plant([ROUNDS_DOWN], {
+        args: ["--", ...args],
+      });
+      expect([status, lines]).toEqual([2, []]);
+      expect(error).toContain("No tests ran");
+    }
+  });
+
   test("without a blood on PATH the tool says so", () => {
     // The other programs that the tool starts stay on PATH.
     const bin = path.join(home, "bin");
