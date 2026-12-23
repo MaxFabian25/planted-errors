@@ -187,7 +187,9 @@ describe("a run in the sandbox", () => {
         writeTest(
           `  Bun.spawn(["sleep", "${seconds}"], { detached: ${String(platform === "linux")} });\n  await Bun.sleep(100_000);`,
         );
-        const tool = Bun.spawn(command([]), {
+        // Without a longer limit, `bun test` ends the run by itself after five seconds.
+        const patient = [...command([]), "--", "--timeout=600000"];
+        const tool = Bun.spawn(patient, {
           cwd: root,
           env: { ...process.env, TMPDIR: base },
           stdout: "ignore",
@@ -274,18 +276,38 @@ describe("a run in the sandbox", () => {
   linux(
     "it can open no socket to the host of a virtual machine, and use no key of the kernel's",
     () => {
-      const run = plant(`
-  const { dlopen } = await import("bun:ffi");
+      const body = (own: boolean) => `
+  const { dlopen, ptr, read } = await import("bun:ffi");
   const { symbols } = dlopen("libc.so.6", {
     socket: { args: ["i32", "i32", "i32"], returns: "i32" },
+    socketpair: { args: ["i32", "i32", "i32", "ptr"], returns: "i32" },
     syscall: { args: ["i64", "i64", "i64", "i64"], returns: "i64" },
+    __errno_location: { args: [], returns: "ptr" },
   });
-  const [AF_INET, AF_VSOCK, SOCK_STREAM, USER_KEYRING] = [2, 40, 1, -4];
-  expect(symbols.socket(AF_INET, SOCK_STREAM, 0)).toBeGreaterThan(0);
-  expect(symbols.socket(AF_VSOCK, SOCK_STREAM, 0)).toBe(-1);
-  const keyctl = process.arch === "x64" ? 250 : 219;
-  expect(Number(symbols.syscall(keyctl, 0, USER_KEYRING, 1))).toBe(-1);`);
-      expect([run.status, run.lines], run.error).toEqual(CAUGHT);
+  const errorOf = (result) => Number(result) === -1 ? read.i32(symbols.__errno_location(), 0) : 0;
+  const [AF_INET, AF_INET6, AF_NETLINK, AF_VSOCK, SOCK_RAW] = [2, 10, 16, 40, 3];
+  const [EAFNOSUPPORT, ENOSYS] = [97, 38];
+  for (const family of [AF_INET, AF_INET6]) expect(symbols.socket(family, 1, 0)).toBeGreaterThan(0);
+  expect(symbols.socket(AF_NETLINK, SOCK_RAW, 0)).toBeGreaterThan(0);
+  expect(errorOf(symbols.socket(AF_VSOCK, 1, 0))).toBe(EAFNOSUPPORT);
+  const [add_key, request_key, keyctl] = process.arch === "x64" ? [248, 249, 250] : [217, 218, 219];
+  const io_uring_setup = 425;
+  for (const call of [add_key, request_key, keyctl, io_uring_setup])
+    expect([call, errorOf(symbols.syscall(call, 0, 0, 0))]).toEqual([call, ENOSYS]);
+  // Datagram sockets can send to any name, so a run has none where Unix sockets are closed to it.
+  const [AF_UNIX, SOCK_STREAM, SOCK_DGRAM] = [1, 1, 2];
+  const pair = ptr(new Int32Array(2));
+  expect(errorOf(symbols.socket(AF_UNIX, SOCK_STREAM, 0))).toBe(${String(own)} ? 0 : EAFNOSUPPORT);
+  expect(symbols.socketpair(AF_UNIX, SOCK_STREAM, 0, pair)).toBe(0);
+  const CLOEXEC = 0o2000000;
+  expect(errorOf(symbols.socketpair(AF_UNIX, SOCK_DGRAM | CLOEXEC, 0, pair))).toBe(${String(own)} ? 0 : EAFNOSUPPORT);`;
+      for (const [own, options] of [
+        [overlays, []],
+        [false, ["--network"]],
+      ] as const) {
+        const run = plant(body(own), options);
+        expect([run.status, run.lines], run.error).toEqual(CAUGHT);
+      }
     },
   );
 
