@@ -321,15 +321,14 @@ export const inPickingOrder = (
     .map(({ error }) => error);
 };
 
+// The language that Bun reads a file as. TypeScript with JSX refuses some generic functions, so the ending matters.
+export const loaderOf = (file: string) =>
+  file.endsWith("x") ? "tsx" : /\.[cm]?ts$/.test(file) ? "ts" : "jsx";
+
 const compiled = (file: string, code: string) => {
   try {
-    const loader = file.endsWith("x")
-      ? "tsx"
-      : /\.[cm]?ts$/.test(file)
-        ? "ts"
-        : "jsx";
     return new Bun.Transpiler({
-      loader,
+      loader: loaderOf(file),
       minifyWhitespace: true,
       deadCodeElimination: true,
     }).transformSync(code);

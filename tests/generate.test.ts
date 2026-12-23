@@ -147,6 +147,21 @@ describe("the choice of errors", () => {
     expect(says(all.toReversed())).toEqual(says(all));
   });
 
+  test("each kind of file is read as its own language", () => {
+    for (const [file, code] of [
+      ["a.ts", "export const f = <T>(a: T) => g(a);"],
+      ["a.tsx", "export const f = (a: number) => <b>{a}</b>;"],
+      ["a.js", "export const f = (a) => <b>{a}</b>;"],
+    ] as const) {
+      const errors = errorsIn(file, code, every(code));
+      expect([file, pick(errors, new Map([[file, code]]), 9)]).toEqual([
+        file,
+        [...errors],
+      ]);
+      expect(errors).toHaveLength(1);
+    }
+  });
+
   test("an error that compiles to the same code, or to that of another one, isn't picked", () => {
     const [first] = all;
     if (first === undefined) throw new Error("no error");

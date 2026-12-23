@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isFile, isUnder, slashes } from "./files.ts";
-import { isScript } from "./generate.ts";
+import { isScript, loaderOf } from "./generate.ts";
 
 const git = (root: string, ...args: ReadonlyArray<string>) => {
   const done = Bun.spawnSync(
@@ -132,13 +132,8 @@ const imported = (root: string, from: string, name: string) => {
 
 const importsOf = (root: string, file: string, code: string) => {
   try {
-    const loader = file.endsWith("x")
-      ? "tsx"
-      : /\.[cm]?ts$/.test(file)
-        ? "ts"
-        : "jsx";
     // scanImports is quicker, but refuses a file that starts with `#!`.
-    return new Bun.Transpiler({ loader })
+    return new Bun.Transpiler({ loader: loaderOf(file) })
       .scan(code)
       .imports.flatMap((found) => imported(root, file, found.path) ?? []);
   } catch {
