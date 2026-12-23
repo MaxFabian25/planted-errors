@@ -1,6 +1,6 @@
 # planted-errors
 
-Put one deliberate mistake at a time in a copy of your code, run a test file on each copy, and see which mistakes your tests miss. The tool is written in [Effect](https://effect.website) and runs your tests with `bun test`, [Vitest](https://vitest.dev) or Python's [unittest](https://docs.python.org/3/library/unittest.html).
+Put one deliberate mistake at a time in a copy of your code, run a test file on each copy, and see which mistakes your tests miss. The tool is written in [Effect](https://effect.website) and runs your tests with `bun test`, [Vitest](https://vitest.dev), Python's [unittest](https://docs.python.org/3/library/unittest.html) or [Blood](https://github.com/anomalyco/blood).
 
 ## Example
 
@@ -58,7 +58,7 @@ test("cancels a slow request", async () => {
 
 ## Install
 
-You need [Bun](https://bun.sh) 1.4.5 or later. Test files for Vitest also need Vitest 4 or later in your project, or [Vite+](https://viteplus.dev), which contains it. The tool is tested with Vitest 5.1.2 and Vite+ 1.11.1. Python test files need `python3` on your `PATH`, or `python` on Windows.
+You need [Bun](https://bun.sh) 1.4.5 or later. Test files for Vitest also need Vitest 4 or later in your project, or [Vite+](https://viteplus.dev), which contains it. The tool is tested with Vitest 5.1.2 and Vite+ 1.11.1. Python test files need `python3` on your `PATH`, or `python` on Windows. Blood test files need `blood` there, and the tool is tested with Blood 0.0.20.
 
 ```bash
 bun add --dev planted-errors
@@ -85,6 +85,7 @@ A file's name and the modules that it imports itself decide how it runs:
 | `TEST`                                                      | Command                                                                              | Failed tests are read from                                                                                    |
 | ----------------------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
 | `*.py`                                                      | `python3 -I -B -u TEST`, with `python` on Windows                                    | a reporter that the tool adds to unittest, or lines that read `FAIL  the name` when the file runs no unittest |
+| `*.blood`                                                   | `blood --json test TEST`                                                             | Blood's own report                                                                                            |
 | imports `vitest`, `vite-plus/test` or `@effect/vitest`      | `vp test run TEST` when `ROOT` holds Vite+, otherwise `vitest run TEST`, both on Bun | a Vitest reporter that the tool adds                                                                          |
 | any other `*.test.*`, `*_test.*`, `*.spec.*`, or `*_spec.*` | `bun test TEST`                                                                      | Bun's `(fail)` lines                                                                                          |
 | any other file                                              | `bun TEST`                                                                           | lines that read `FAIL  the name`, and the `(fail)` lines of a `bun test` that it runs                         |
@@ -101,6 +102,14 @@ sys.path.insert(0, str(Path(__file__).parent))
 ```
 
 To run several unittest files, use a Python file that calls `unittest.main(module=None, argv=["", "discover", "-s", "tests"])`. Your file can also use another runner, such as `unittest-xml-reporting`, `absltest` or Django's. A failed test counts only when the unchanged copy ran a test of the same class, because runners make up a failed test for a file that they can't load. The tool can't see the tests of a unittest that runs in another process, so a file that starts one has to print a line that reads `FAIL  the name` itself.
+
+For Blood, `ROOT` is the folder that holds `package.blood`, or the workspace's folder:
+
+```console
+$ bunx planted-errors price.blood price_tests.blood plants.json .
+```
+
+The copies hold your `.blood` folder, so Blood can reuse its compiled code and the results of tests that a mistake can't reach.
 
 ### Results
 
@@ -127,6 +136,9 @@ The exit code is 0 when every mistake was caught and 1 when one wasn't. It is 2 
 - The copies leave out `.git`, `__pycache__` and Python virtual environments. Use `--keep-git` when a test needs the repository's history.
 - The tool doesn't run pytest. When your file starts pytest itself, the tool sees only the tests in `unittest.TestCase` classes, but not those in Twisted's own `TestCase`, and no failing `setUpClass`. Pass pytest's exit code on, as in `sys.exit(pytest.main([__file__]))`. Without it, the tool can't stop when a test already fails without a mistake.
 - Under pytest, a mistake that makes a whole class skip its tests is `CRASHED`, although pytest passes. If the last test is marked with `pytest.mark.xfail`, the tool takes the unchanged code for failing and stops, so use `unittest.expectedFailure` there.
+- Blood runs one test for at most 30 seconds, so a mistake that makes it loop is `CAUGHT`. Blood writes its report when all tests have ended, so if many of them loop, the tool can stop the run first and the mistake is `TIMED OUT`. A shorter limit prevents that, as in `-- --timeout 2`.
+- A mistake that Blood refuses to compile is `CRASHED`, also when it is an ownership error that no test looks for. So is a mistake that leaves Blood without a verdict and fails no other test. Examples are a test whose `assume` turns every generated input away, and an endless loop under `std.tasks.Tasks.Deterministic`.
+- Blood counts a test as passed when the code ends the process with exit code 0 during it, so that mistake is `MISSED`.
 - A Python test runs with the `python3` on your `PATH`, so activate a virtual environment first if the test needs its packages. The test then uses the environment itself and not a copy, also when it installs a package.
 - If your project is installed in that environment in editable mode, a process that doesn't find the copy first imports the original code, and every mistake is `MISSED`. This happens to a test without the `sys.path` line above, and to a command of your project that a test starts. For such a command, set `PYTHONPATH` to the folder that holds your code, and the tool points it into the copy. An editable install by `scikit-build-core` wins over both. Install the project without `-e` there, which works only when it has no compiled part.
 - unittest counts a test as run when a decorator or `skipTest` skips it. A Python file whose tests are all skipped that way doesn't stop the tool, and every mistake is `MISSED`.
