@@ -8,6 +8,7 @@ import {
   Effect,
   Layer,
   Option,
+  Predicate,
   Result,
   Schedule,
   Schema,
@@ -1476,7 +1477,11 @@ type Arguments = Option.Option.Value<ReturnType<typeof readArguments>>;
 class Halt extends Schema.TaggedError<
   Halt,
   { readonly brand: unique symbol }
->()("Halt", { message: Schema.String }) {}
+>()("Halt", {
+  message: Schema.String,
+  // Whether the reason is only that TEST runs no test here.
+  noTests: Schema.optionalKey(Schema.Boolean),
+}) {}
 
 const attempt = <A>(run: () => A) =>
   Effect.try({
@@ -1613,6 +1618,7 @@ const measure = Effect.fnUntraced(function* (
   if (baseline.empty) {
     return yield* new Halt({
       message: `No tests ran: check the filter, skipped tests, and whether the code exits when it is imported. The test file is ${test}.`,
+      noTests: true,
     });
   }
   if (!baseline.passed) {
@@ -1939,6 +1945,7 @@ const plantDiff = Effect.fnUntraced(function* (
   range: string,
 ) {
   const stdio = yield* Stdio;
+  const machine = yield* Machine;
   const root = resolved(
     options.positional[0] ??
       (yield* attempt(() => repositoryOf(process.cwd()))),
@@ -2013,7 +2020,19 @@ const plantDiff = Effect.fnUntraced(function* (
     const measured = new Map<string, Measured>();
     for (const test of tests) {
       const runner = yield* chooseRunner(options, root, test);
-      measured.set(test, yield* measure(bench, test, runner));
+      const found = yield* Effect.result(measure(bench, test, runner));
+      if (Result.isSuccess(found)) {
+        measured.set(test, found.success);
+      } else if (
+        Predicate.isTagged(found.failure, "Halt") &&
+        found.failure.noTests &&
+        finder
+      ) {
+        // Such as a file whose tests all need another system.
+        yield* stdio.err(`${test} runs no test here, so it is left out.\n`);
+      } else {
+        return yield* found.failure;
+      }
     }
     const benchesOf = (file: string) =>
       (testsOf.get(file) ?? []).flatMap((test) => measured.get(test) ?? []);
@@ -2026,7 +2045,10 @@ const plantDiff = Effect.fnUntraced(function* (
       `Planting ${String(picked.length)} of the ${String(all.length)} errors that ${String(lineCount)} changed lines in ${files(sources.size)} can hold. That takes up to about ${fixed1(most)} s.\n`,
     );
     yield* sayUnreadMemory(
-      Math.max(...[...measured.values()].map(({ limits }) => limits.seconds)),
+      Math.max(
+        machine.floorSeconds,
+        ...[...measured.values()].map(({ limits }) => limits.seconds),
+      ),
     );
 
     const counts = {

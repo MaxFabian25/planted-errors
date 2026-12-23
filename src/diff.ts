@@ -137,11 +137,12 @@ const importsOf = (root: string, file: string, code: string) => {
       : /\.[cm]?ts$/.test(file)
         ? "ts"
         : "jsx";
+    // scanImports is quicker, but refuses a file that starts with `#!`.
     return new Bun.Transpiler({ loader })
-      .scanImports(code)
-      .flatMap((found) => imported(root, file, found.path) ?? []);
+      .scan(code)
+      .imports.flatMap((found) => imported(root, file, found.path) ?? []);
   } catch {
-    return [];
+    return []; // code that Bun can't read
   }
 };
 

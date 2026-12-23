@@ -144,7 +144,7 @@ describe("the tests of a file", () => {
   test("those that import it come from near to far, with a changed one first", () => {
     write({
       "src/a.ts": "export const a = 1;\n",
-      "src/b/index.ts": 'export * from "../a.js";\n',
+      "src/b/index.ts": '#!/usr/bin/env bun\nexport * from "../a.js";\n',
       "src/a.test.ts": 'import { a } from "./a";\n',
       "test/direct.test.ts": 'import { a } from "../src/a.ts";\n',
       "test/far.test.ts": 'import { a } from "../src/b";\n',
@@ -240,6 +240,23 @@ describe("a run on a diff", () => {
     expect(run.lines.at(-1)).toMatch(
       /^ {2}\d+ not reached, because no test ran the line$/,
     );
+  });
+
+  test("a test file that runs no test here is left out, unless the caller named it", () => {
+    commit({
+      "src/total.ts": TOTAL,
+      "src/total.test.ts":
+        'import { test } from "bun:test";\nimport "./total.ts";\ntest.skip("elsewhere", () => {});\n',
+    });
+    const run = plant("--diff", "HEAD~1..HEAD", "--limit=1");
+    expect([run.status, run.lines[1]], run.error).toEqual([
+      1,
+      "Score: 0 of 1 errors caught (0%)",
+    ]);
+    expect(run.error).toContain("total.test.ts runs no test here");
+    const named = plant("--diff", "HEAD~1..HEAD", "--test=src/total.test.ts");
+    expect([named.status, named.lines]).toEqual([2, []]);
+    expect(named.error).toContain("No tests ran");
   });
 
   test("a file without a test counts, and a test that the caller names is used", () => {
