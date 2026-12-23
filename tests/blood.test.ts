@@ -92,13 +92,14 @@ const plant = (
 const ROUNDS_DOWN = ["rounds down", "rows + 24", "rows + 0"];
 
 describe("a Blood test file", () => {
-  bloodTest("names the tests that fail, trap or never end", () => {
+  bloodTest("names the tests that fail, trap, crash or never end", () => {
     const { status, lines } = plant(
       [
         ROUNDS_DOWN,
         ["traps below zero", "rows + 24", "rows - 27"],
         ["never halves", "left / 2", "left"],
         ["nothing costs something", "cents == 0", "cents != 0"],
+        ["runs out of stack", "cents == 0", "!is_free(cents + 1)"],
       ],
       { args: ["--", "--timeout", "2"] },
     );
@@ -107,7 +108,8 @@ describe("a Blood test file", () => {
       "CAUGHT traps below zero: price.a page that is partly full counts failed",
       "CAUGHT never halves: price.halves failed",
       'CAUGHT nothing costs something: price.says "free" for nothing: 0 øre failed',
-      "4 of 4 plants caught",
+      'CAUGHT runs out of stack: price.says "free" for nothing: 0 øre failed',
+      "5 of 5 plants caught",
     ]);
     expect(status).toBe(0);
     expect(fs.readFileSync(path.join(root, "price.blood"), "utf8")).toBe(PRICE);
