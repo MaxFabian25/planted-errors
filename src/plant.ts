@@ -386,7 +386,7 @@ const bloodReport = ({ output }: RunResult) => {
   }));
 };
 
-// A Blood file. Blood keeps the results of tests that a mistake can't reach, so it runs only the others again.
+// A Blood file, run by the user's own Blood.
 const blood: Runner = {
   name: "Blood",
   command: ({ test }) => {

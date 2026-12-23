@@ -109,7 +109,7 @@ For Blood, `ROOT` is the folder that holds `package.blood`, or the workspace's f
 $ bunx planted-errors price.blood price_tests.blood plants.json .
 ```
 
-The copies hold your `.blood` folder. Blood keeps test results there, so each run repeats only the tests that the mistake can reach.
+The copies hold your `.blood` folder, so Blood can reuse its compiled code and the results of tests that a mistake can't reach.
 
 ### Results
 
