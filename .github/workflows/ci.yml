@@ -23,8 +23,9 @@ jobs:
       combined-type-check: true
       run-doctor: false
       run-actionlint: false
-      test-command: bun run build && bun run test
+      test-command: bun run ci:sandbox && bun run build && bun run test
       pull-request-test-command: |
+        bun run ci:sandbox
         bun run build
         bun --no-env-file scripts/docs-only.ts || bun run test
 
@@ -46,7 +47,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run build
       # The other tests cover scripts that only the Verify job runs.
-      - run: bun test --timeout=180000 tests/plant.test.ts
+      - run: bun test --timeout=180000 tests/plant.test.ts tests/report.test.ts tests/generate.test.ts tests/diff.test.ts tests/sandbox.test.ts
 
   blood:
     name: Test (Blood)
@@ -72,6 +73,7 @@ jobs:
           VERSION: 0.0.20
           SHA256: 84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7
       - run: blood --version
+      - run: bun run ci:sandbox
       - run: bun test --timeout=180000 tests/blood.test.ts
 
   main:

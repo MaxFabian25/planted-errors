@@ -1,0 +1,212 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { isFile, isUnder, slashes } from "./files.ts";
+import { isScript } from "./generate.ts";
+
+const git = (root: string, ...args: ReadonlyArray<string>) => {
+  const done = Bun.spawnSync(
+    ["git", "-c", "core.quotePath=false", "-C", root, ...args],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  if (done.exitCode !== 0) {
+    throw new Error(
+      `git ${args[0] ?? ""} failed: ${done.stderr.toString().trim()}`,
+    );
+  }
+  return done.stdout.toString();
+};
+
+export const repositoryOf = (folder: string) =>
+  git(folder, "rev-parse", "--show-toplevel").trim();
+
+const HUNK = /^@@ -\S+ \+(\d+)(?:,(\d+))? @@/;
+
+// The lines that a diff adds or changes, by file, from the output of `git diff --unified=0`.
+export const changedLines = (diff: string) => {
+  const files = new Map<string, Set<number>>();
+  let lines = new Set<number>();
+  // The lines of the current hunk that are still to come. One of them can look like a header.
+  let left = 0;
+  for (const line of diff.split("\n")) {
+    if (left > 0 && line.startsWith("+")) {
+      left -= 1;
+      continue;
+    }
+    const hunk = HUNK.exec(line);
+    if (hunk) {
+      const first = Number(hunk[1]);
+      left = Number(hunk[2] ?? 1);
+      for (let at = first; at < first + left; at += 1) lines.add(at);
+    } else if (line.startsWith("+++ b/")) {
+      lines = new Set();
+      // Git ends a name that holds a space with a tab.
+      files.set(line.slice("+++ b/".length).replace(/\t$/, ""), lines);
+    }
+  }
+  return files;
+};
+
+// The changed lines of each file under ROOT. The files in ROOT have to be those of the diff's newer side.
+export const readDiff = (root: string, range: string) => {
+  if (range === "" || range.startsWith("-")) {
+    throw new Error(`"${range}" names no commits`);
+  }
+  const [, newer] = /\.\.\.?([^.].*)?$/.exec(range) ?? [];
+  const isRange = /\.\.\.?/.test(range);
+  const files = changedLines(
+    git(
+      root,
+      "diff",
+      "--unified=0",
+      "--no-color",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--find-renames",
+      "--diff-filter=d",
+      "--relative",
+      "--src-prefix=a/",
+      "--dst-prefix=b/",
+      range,
+      "--",
+      ".",
+    ),
+  );
+  if (isRange && files.size > 0) {
+    const other = git(
+      root,
+      "diff",
+      "--name-only",
+      "--relative",
+      newer ?? "HEAD",
+      "--",
+      ...[...files.keys()].map((file) => `:(literal)${file}`),
+    ).trim();
+    if (other !== "") {
+      throw new Error(
+        `These files differ from ${newer ?? "HEAD"}, so its line numbers don't fit them: ${other.split("\n").join(", ")}. ` +
+          "Check that commit out, or name only the older commit to include what isn't committed yet",
+      );
+    }
+  }
+  return files;
+};
+
+const TEST = /[._](?:test|spec)\.[cm]?[jt]sx?$/;
+const TEST_FOLDER =
+  /(?:^|\/)(?:__tests__|__mocks__|tests?|specs?|e2e|fixtures?|testdata)\//;
+const GENERATED = /@generated|\bgenerated\b.*\b(?:do not|don't) edit\b/i;
+
+// Why the tool plants nothing in a file, or none when it does.
+export const reasonToSkip = (file: string, source: string) =>
+  !isScript(file)
+    ? "no JavaScript or TypeScript"
+    : TEST.test(file) || TEST_FOLDER.test(file)
+      ? "tests"
+      : GENERATED.test(source.split("\n", 5).join("\n"))
+        ? "generated"
+        : undefined;
+
+const ENDINGS = ["", ".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs"];
+const INDEXES = ENDINGS.slice(1).map((ending) => `/index${ending}`);
+
+// The file under ROOT that an import leads to, if any.
+const imported = (root: string, from: string, name: string) => {
+  if (name.startsWith(".")) {
+    const file = path.resolve(path.dirname(from), name);
+    // TypeScript lets an import name the .js file that a .ts file becomes.
+    const typed = file.replace(/\.([cm]?)js(x?)$/, ".$1ts$2");
+    return [
+      ...[...ENDINGS, ...INDEXES].map((ending) => file + ending),
+      typed,
+    ].find(isFile);
+  }
+  try {
+    const file = fs.realpathSync(Bun.resolveSync(name, path.dirname(from)));
+    return isUnder(file, root) && !slashes(file).includes("/node_modules/")
+      ? file
+      : undefined;
+  } catch {
+    return undefined; // a built-in module, or one that isn't installed
+  }
+};
+
+const importsOf = (root: string, file: string, code: string) => {
+  try {
+    const loader = file.endsWith("x")
+      ? "tsx"
+      : /\.[cm]?ts$/.test(file)
+        ? "ts"
+        : "jsx";
+    return new Bun.Transpiler({ loader })
+      .scanImports(code)
+      .flatMap((found) => imported(root, file, found.path) ?? []);
+  } catch {
+    return [];
+  }
+};
+
+const stem = (file: string) =>
+  path.basename(file).replace(/(?:[._](?:test|spec))?\.[^.]+$/, "");
+
+export const MOST_TESTS = 3;
+
+// Finds the test files for a source file: those that import it, directly or through other files, or that name it as a
+// program to start. The ones that the diff changes come first, then those with its name, then the nearest ones.
+export const testFinder = (root: string, changed: ReadonlySet<string>) => {
+  const files = git(
+    root,
+    "ls-files",
+    "-z",
+    "--cached",
+    "--others",
+    "--exclude-standard",
+  )
+    .split("\0")
+    .filter((file) => isScript(file) && isFile(path.join(root, file)));
+  const importers = new Map<string, Set<string>>();
+  const tests = new Map<string, string>();
+  for (const file of files) {
+    const full = path.join(root, file);
+    const code = fs.readFileSync(full, "utf8");
+    if (TEST.test(file)) tests.set(file, code);
+    for (const target of importsOf(root, full, code)) {
+      const key = slashes(path.relative(root, target));
+      importers.set(key, (importers.get(key) ?? new Set()).add(file));
+    }
+  }
+  return (source: string) => {
+    const distance = new Map([[source, 0]]);
+    for (const [file, steps] of distance) {
+      for (const importer of importers.get(file) ?? []) {
+        if (!distance.has(importer)) distance.set(importer, steps + 1);
+      }
+    }
+    const base = path.basename(source).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const named = new RegExp(`["'\`/]${base}["'\`]`);
+    const ranked = [...tests]
+      .flatMap(([file, code]) => {
+        const steps = named.test(code) ? 1 : distance.get(file);
+        return steps === undefined ? [] : [{ file, steps }];
+      })
+      .map(({ file, steps }) => ({
+        file,
+        rank: [
+          changed.has(file) ? 0 : 1,
+          stem(file) === stem(source) ? 0 : 1,
+          steps,
+        ],
+      }))
+      .sort((a, b) => {
+        const at = a.rank.findIndex((value, index) => value !== b.rank[index]);
+        return at === -1
+          ? a.file < b.file
+            ? -1
+            : 1
+          : (a.rank[at] ?? 0) - (b.rank[at] ?? 0);
+      });
+    return {
+      tests: ranked.slice(0, MOST_TESTS).map(({ file }) => file),
+      others: Math.max(0, ranked.length - MOST_TESTS),
+    };
+  };
+};

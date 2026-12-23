@@ -51,9 +51,12 @@
     "format:check": "bun fmt --check",
     "check": "effect-tsgo oxlint --type-aware --type-check",
     "test": "bun test --timeout=180000 tests",
+    "ci:sandbox": "sudo apt-get install -qq -y bubblewrap && sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0",
     "verify": "bun run build && bun run check && bun run test"
   },
   "devDependencies": {
+    "@babel/parser": "8.1.9",
+    "@babel/types": "8.1.8",
     "@effect/vitest": "4.2.1",
     "@types/bun": "1.5.0",
     "effect": "4.2.1",
