@@ -144,16 +144,14 @@ describe("a run in the sandbox", () => {
 
   sandboxed("it can't end a process outside", async () => {
     const other = Bun.spawn(["sleep", "60"]);
-    try {
-      const run = plant(
-        `  try { process.kill(${String(other.pid)}, "SIGKILL"); } catch {}`,
-      );
-      expect([run.status, run.lines], run.error).toEqual(CAUGHT);
-      expect(other.exitCode ?? other.signalCode).toBeNull();
-    } finally {
-      other.kill();
-      await other.exited;
-    }
+    const run = plant(
+      `  try { process.kill(${String(other.pid)}, "SIGKILL"); } catch {}`,
+    );
+    // The signal that ended it is the first one that reached it.
+    other.kill("SIGTERM");
+    await other.exited;
+    expect([run.status, run.lines], run.error).toEqual(CAUGHT);
+    expect(other.signalCode).toBe("SIGTERM");
   });
 
   sandboxed(
