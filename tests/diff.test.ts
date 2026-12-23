@@ -210,7 +210,7 @@ describe("a run on a diff", () => {
       "Nothing planted in 1 file with no JavaScript or TypeScript: README.md\n",
     );
     expect(run.error).toContain(
-      "Planting 7 of the 7 errors that 6 changed lines in 1 file can hold.",
+      "Planting 7 of the 7 errors that the changed lines in 1 file can hold.",
     );
     expect(plant("--diff", "HEAD~1..HEAD", "--limit=3").lines).toEqual(
       plant("--diff=HEAD~1..HEAD", "--limit", "3", root).lines,

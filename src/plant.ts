@@ -1956,7 +1956,6 @@ const plantDiff = Effect.fnUntraced(function* (
   const sources = new Map<string, string>();
   const leftOut = new Map<string, Array<string>>();
   const all: Array<Generated> = [];
-  let lineCount = 0;
   for (const [file, lines] of changed) {
     const full = path.join(root, file);
     if (lines.size === 0 || !isFile(full)) continue;
@@ -1970,7 +1969,6 @@ const plantDiff = Effect.fnUntraced(function* (
       if (Result.isSuccess(found)) {
         all.push(...found.success);
         sources.set(file, source);
-        lineCount += lines.size;
       } else {
         reason = `unreadable code (${found.failure.message})`;
       }
@@ -2044,7 +2042,7 @@ const plantDiff = Effect.fnUntraced(function* (
         .reduce((sum, { wall }) => sum + wall, 0) +
       [...measured.values()].reduce((sum, { wall }) => sum + wall, 0);
     yield* stdio.err(
-      `Planting ${String(picked.length)} of the ${String(all.length)} errors that ${String(lineCount)} changed lines in ${files(sources.size)} can hold. That takes up to about ${fixed1(most)} s.\n`,
+      `Planting ${String(picked.length)} of the ${String(all.length)} errors that the changed lines in ${files(sources.size)} can hold. That takes up to about ${fixed1(most)} s.\n`,
     );
     yield* sayUnreadMemory(
       Math.max(

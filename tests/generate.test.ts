@@ -75,10 +75,19 @@ describe("the errors for a piece of code", () => {
     ]);
   });
 
-  test("a step of a while loop stays, because without it the loop would never end", () => {
-    const loop = "while (a) {\n  b += c;\n  d(() => {\n    b = c;\n  });\n}";
+  test("no error makes a while loop run for ever: its steps and the parts of its condition stay", () => {
+    const loop =
+      "while (a > 1) {\n  b += c;\n  d(() => {\n    b = c;\n  });\n}";
     const lines = errorsIn("a.ts", loop, every(loop)).map(({ line }) => line);
     expect(lines).toEqual([1, 3, 4]);
+    const counted = "for (let a = b; a < c; a += d) {\n  e = a;\n}";
+    expect(
+      errorsIn("a.ts", counted, every(counted)).map(({ says }) => says),
+    ).toEqual([
+      "`a < c` became `false`",
+      "`a < c` became `a <= c`",
+      "`e = a;` was removed",
+    ]);
   });
 
   test("JSX and plain JavaScript are read too", () => {

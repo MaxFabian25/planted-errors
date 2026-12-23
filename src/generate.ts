@@ -115,13 +115,11 @@ const canGo = (expression: Ast.Expression, looping: boolean) =>
         expression.type === "OptionalCallExpression" ||
         expression.type === "YieldExpression";
 
-const LOOPS = new Set([
-  "WhileStatement",
-  "DoWhileStatement",
-  "ForStatement",
-  "ForInStatement",
-  "ForOfStatement",
-]);
+// A loop that ends only when its own code makes it end.
+const mayRunForever = (node: Ast.Node) =>
+  node.type === "WhileStatement" ||
+  node.type === "DoWhileStatement" ||
+  (node.type === "ForStatement" && !node.update);
 const isFunction = (node: Ast.Node) =>
   /Function|Method$/.test(node.type) || node.type === "StaticBlock";
 
@@ -288,8 +286,13 @@ export const errorsIn = (
     ) {
       removed("statement", node);
     }
-    const inside = LOOPS.has(node.type) || (looping && !isFunction(node));
-    for (const child of childrenOf(node)) visit(child, inside);
+    const open = mayRunForever(node);
+    const inside = open || (looping && !isFunction(node));
+    for (const child of childrenOf(node)) {
+      // An error in the condition of such a loop could keep it running until the time limit.
+      if (open && "test" in node && child === node.test) continue;
+      visit(child, inside);
+    }
   };
   visit(program, false);
   return found;
