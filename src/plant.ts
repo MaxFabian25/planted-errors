@@ -39,8 +39,9 @@ that runs git in its copy fails there. With --keep-git the copies keep \`.git\`;
 linked worktree, then stops the run, because its copies would share the original's index and branches.
 TEST runs in the copy of the folder you are in, or of ROOT when you are outside it, so it finds the same bunfig.toml,
 .env and relative paths as your own runs. A \`.py\` file runs as with \`python3 -I -B -u TEST\`, or \`python\` on Windows,
-through a small file that reports what unittest finds, so a unittest file has to call \`unittest.main()\` itself. For any
-other file, what TEST itself imports decides how it runs. A file that imports \`vitest\`, \`vite-plus/test\` or
+through a small file that reports what unittest finds, so a unittest file has to call \`unittest.main()\` itself. A
+\`.blood\` file runs as \`blood --json test TEST\`, with the \`blood\` on your PATH, and SOURCE, TEST and package.blood belong
+in ROOT. For any other file, what TEST itself imports decides how it runs. A file that imports \`vitest\`, \`vite-plus/test\` or
 \`@effect/vitest\` runs under Vitest on Bun, as \`vp test run TEST\` when ROOT holds Vite+ and as \`vitest run TEST\`
 otherwise. A file that imports \`bun:test\`, or none of these, runs as \`bun test TEST\` when its name is \`*.test.*\`,
 \`*_test.*\`, \`*.spec.*\` or \`*_spec.*\`, and as \`bun TEST\` otherwise. TEST must find SOURCE by a path relative to itself.
@@ -53,7 +54,7 @@ Everything after \`--\` is passed to TEST as its arguments. In each of them, \`{
 does not exist yet, a new one for each run, for a TEST that writes its results to a folder it must create itself. The
 folder goes when its run ends.
 
-The tool stops when \`bun test\`, Vitest or unittest runs no test on the unchanged copy. When TEST prints nothing for that
+The tool stops when \`bun test\`, Vitest, unittest or Blood runs no test on the unchanged copy. When TEST prints nothing for that
 copy, the tool says so on stderr and goes on, because a file whose tests nothing starts is silent too.
 For a linter, use --lint-control=RULE. Include one extra plant labelled RULE. It must cause TEST to exit 1 and print exactly
 "FAIL  RULE  PATH" for that violation, where PATH is SOURCE relative to the folder TEST runs in,
@@ -80,7 +81,8 @@ prints for a beforeAll or afterAll hook. For Vitest, they are the tests of TEST 
 which the tool adds. That one and Vitest's default reporter replace those in your configuration. For a Python file that
 runs unittest, they are the tests that unittest reports as failed, among them one that was expected to fail and passed.
 Such a test counts only when the unchanged copy ran a test of the same class, because a runner makes up a failed test
-for a file that it can't load. For any other file, they are the lines that it prints as \`FAIL\`, two spaces and the
+for a file that it can't load. For a Blood file, they are the tests that fail, trap or pass Blood's own time limit in its
+report, and a plant that Blood refuses to compile is CRASHED. For any other file, they are the lines that it prints as \`FAIL\`, two spaces and the
 check's name, which ends at the next two spaces, and the \`(fail) name\` lines of a \`bun test\` that it runs, when Bun
 counts a failed test.
 The tool can't see the tests of a unittest that TEST starts as another process, so such a TEST has to print those FAIL
@@ -130,6 +132,8 @@ interface Runner {
   }) => ReadonlyArray<string>;
   // `unchanged` is the unchanged copy's own run.
   readonly read: (run: RunResult, unchanged: RunResult) => Results;
+  // What a person reads when the unchanged copy fails, for a runner whose output is written for programs.
+  readonly explain?: (run: RunResult) => string;
 }
 
 const unique = (names: ReadonlyArray<string>) => [...new Set(names)];
@@ -347,6 +351,79 @@ const python: Runner = {
   },
 };
 
+// What `blood --json test` prints: one object, with each test it picked and each one that it could not build.
+// oxlint-disable-next-line anti-slop/require-excess-property-error -- the report holds much more, and a new Blood can add to it
+const bloodLine = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({
+      choices: Schema.Array(
+        Schema.Struct({
+          name: Schema.String,
+          // Null for a test that the compiler refused. `stop` says how the others ended, such as "Failed" or "Timeout".
+          observation: Schema.NullOr(
+            Schema.Struct({ stop: Schema.String, detail: Schema.String }),
+          ),
+        }),
+      ),
+      refusals: Schema.Array(
+        Schema.Struct({ name: Schema.String, why: Schema.String }),
+      ),
+    }),
+  ),
+);
+const bloodReport = ({ output }: RunResult) => {
+  const report = splitLines(output)
+    .flatMap((line) => Option.toArray(bloodLine(line)))
+    .at(-1);
+  return Option.map(Option.fromUndefinedOr(report), (found) => ({
+    tests: found.choices.length,
+    failed: found.choices.flatMap(({ name, observation }) =>
+      observation === null || observation.stop === "Complete"
+        ? []
+        : [{ name, why: observation.detail || observation.stop }],
+    ),
+    refused: found.refusals,
+  }));
+};
+
+// A Blood file. Blood keeps the results of tests that a mistake can't reach, so it runs only the others again.
+const blood: Runner = {
+  name: "Blood",
+  command: ({ test }) => {
+    const program = Bun.which("blood");
+    if (program === null) {
+      throw new Error("no blood on PATH runs the test");
+    }
+    return [program, "--json", "test", test];
+  },
+  read: (run) =>
+    Option.match(bloodReport(run), {
+      // Blood prints no report when it can't read the package.
+      onNone: () => ({
+        passed: false,
+        failed: [],
+        finished: false,
+        empty: false,
+        last: lastLine(run.output),
+      }),
+      onSome: ({ tests, failed, refused }) => ({
+        passed: Option.contains(run.status, 0),
+        failed: unique(failed.map(({ name }) => name)),
+        finished: true,
+        empty: tests === 0,
+        last: splitLines(refused[0]?.why ?? "")[0] ?? "",
+      }),
+    }),
+  explain: (run) =>
+    Option.match(bloodReport(run), {
+      onNone: () => run.output,
+      onSome: ({ failed, refused }) =>
+        [...failed, ...refused]
+          .map(({ name, why }) => `${name}: ${why}`)
+          .join("\n"),
+    }),
+};
+
 // The reporter that Vitest loads beside its own. It adds a line to the report when a test of TEST ends and one when the
 // run ends, so that a run that the tool stops has still named the tests that failed before. Vitest takes TEST as a part
 // of a path, so it can run other files too. The native realpath writes out a short Windows name such as RUNNER~1.
@@ -436,6 +513,9 @@ const runnerOf = (test: string, root: string): Option.Option<Runner> => {
   if (test.endsWith(".py")) {
     return Option.some(python);
   }
+  if (test.endsWith(".blood")) {
+    return Option.some(blood);
+  }
   const imports = importsOf(test);
   if (
     imports.includes("bun:test") ||
@@ -459,13 +539,16 @@ const runnerOf = (test: string, root: string): Option.Option<Runner> => {
 };
 
 // How a run of the unchanged copy that failed ended.
-const ending = ({ output, status, stopped }: RunResult) =>
-  Option.match(status, {
+const ending = (run: RunResult, runner: Runner) => {
+  const { status, stopped } = run;
+  const output = runner.explain?.(run) ?? run.output;
+  return Option.match(status, {
     onNone: () =>
       Option.match(stopped, { onNone: () => output, onSome: (s) => s.reason }),
     onSome: (code) =>
       `exited ${String(code)} and ended with:\n${splitLines(output).slice(-TAIL).join("\n")}`,
   });
+};
 const FRESH = "{fresh}"; // in a TEST argument, the path of a folder that does not exist yet
 const TAIL = 40; // lines of a failed unchanged run that stderr shows
 const NAMED = 3; // failed tests a CAUGHT line names
@@ -1237,7 +1320,7 @@ export const main = (argv: ReadonlyArray<string>, program: Program) =>
       }
       if (!baseline.passed) {
         yield* stdio.err(
-          `the unchanged copy fails, so a failing plant would prove nothing. Its run ${ending(result)}\n`,
+          `the unchanged copy fails, so a failing plant would prove nothing. Its run ${ending(result, runner)}\n`,
         );
         return 2;
       }
@@ -1408,7 +1491,7 @@ export const main = (argv: ReadonlyArray<string>, program: Program) =>
           yield* stdio.err(
             "the unchanged copy passed before the first plant and fails after the last, so a CAUGHT line can be wrong. " +
               "A failed test left something outside its copy, such as a row in a database or a running server, or a test doesn't always pass. " +
-              `The last run ${ending(again)}\n`,
+              `The last run ${ending(again, runner)}\n`,
           );
           return 2;
         }

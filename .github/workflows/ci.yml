@@ -48,8 +48,34 @@ jobs:
       # The other tests cover scripts that only the Verify job runs.
       - run: bun test --timeout=180000 tests/plant.test.ts
 
+  blood:
+    name: Test (Blood)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      # After a new version here, change the one in the README too.
+      - run: |
+          curl -fsSL -o blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-linux-x86_64.tar.gz"
+          echo "$SHA256  blood.tar.gz" | sha256sum --check
+          mkdir blood
+          tar -xzf blood.tar.gz -C blood --strip-components=1
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+        working-directory: ${{ runner.temp }}
+        env:
+          VERSION: 0.0.20
+          SHA256: 84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7
+      - run: blood --version
+      - run: bun test --timeout=180000 tests/blood.test.ts
+
   main:
-    needs: [verify, systems]
+    needs: [verify, systems, blood]
     if: always() && github.ref == 'refs/heads/main' && !startsWith(github.event_name, 'pull_request')
     permissions:
       actions: read

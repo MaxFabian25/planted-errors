@@ -3,6 +3,7 @@
   "version": "0.2.0",
   "description": "Put one deliberate mistake at a time in a copy of your code and see whether your tests notice.",
   "keywords": [
+    "blood-lang",
     "bun",
     "cli",
     "coding-agents",
