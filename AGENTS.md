@@ -2,7 +2,7 @@
 
 A command-line tool that plants one mistake at a time in a copy of a source file and runs its test file on each copy.
 
-- `src/plant.ts` is the program and holds its usage text. `src/stdio.ts` writes its output. `src/memory.ts` reads the memory of a run. `src/sandbox.ts` holds the sandboxes of Linux and macOS. `src/generate.ts` makes and picks the errors of `--diff`, and `src/diff.ts` reads the diff and finds the tests.
+- `src/plant.ts` is the program and holds its usage text. `src/stdio.ts` writes its output. `src/memory.ts` reads the memory of a run. `src/sandbox.ts` holds the sandboxes of Linux and macOS. For Linux, `src/outside.ts` cuts off the sockets and named pipes on the disk, and `src/filter.ts` is the filter of system calls. `src/generate.ts` makes and picks the errors of `--diff`, and `src/diff.ts` reads the diff and finds the tests.
 - The `planted-error-checks` skill in `MaxFabian25/dotfiles` bundles `src/plant.ts` at a pinned commit and starts it with `runProgram`, so keep that export and its `Program` type working.
 - The tests need a working sandbox: `bwrap` on Linux, where `bun run ci:sandbox` sets it up on a CI machine. On Windows they pass `--no-sandbox`.
 - `tests/plant.test.ts` runs the program on small projects it writes to a temporary folder. One test also runs the built file, so run `bun run build` first. `bun run verify` builds, typechecks, lints and tests.

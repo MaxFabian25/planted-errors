@@ -19,6 +19,23 @@ const git = (root: string, ...args: ReadonlyArray<string>) => {
 export const repositoryOf = (folder: string) =>
   git(folder, "rev-parse", "--show-toplevel").trim();
 
+// The name in a header of a diff. Git ends one that holds a space with a tab, and writes one that holds a quotation mark,
+// a backslash or a control character as a string of C.
+const nameIn = (header: string) => {
+  const name = header.replace(/\t$/, "");
+  const quoted = /^"(.*)"$/.exec(name)?.[1];
+  if (quoted === undefined) return name;
+  const letters = { a: "\x07", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+  const named = new Map([...Object.entries(letters), ["v", "\v"]]);
+  return quoted.replace(
+    /\\(?:([0-7]{3})|(.))/g,
+    (_, octal: string | undefined, letter: string) =>
+      octal === undefined
+        ? (named.get(letter) ?? letter)
+        : String.fromCharCode(Number.parseInt(octal, 8)),
+  );
+};
+
 const HUNK = /^@@ -\S+ \+(\d+)(?:,(\d+))? @@/;
 
 // The lines that a diff adds or changes, by file, from the output of `git diff --unified=0`.
@@ -37,10 +54,9 @@ export const changedLines = (diff: string) => {
       const first = Number(hunk[1]);
       left = Number(hunk[2] ?? 1);
       for (let at = first; at < first + left; at += 1) lines.add(at);
-    } else if (line.startsWith("+++ b/")) {
+    } else if (line.startsWith("+++ ")) {
       lines = new Set();
-      // Git ends a name that holds a space with a tab.
-      files.set(line.slice("+++ b/".length).replace(/\t$/, ""), lines);
+      files.set(nameIn(line.slice("+++ ".length)).slice("b/".length), lines);
     }
   }
   return files;

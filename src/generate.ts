@@ -276,7 +276,10 @@ export const errorsIn = (
       node.type === "ArrowFunctionExpression" &&
       node.body.type !== "BlockStatement"
     ) {
-      returned(node.body, `=> ${codeOf(node.body)}`, "=> undefined");
+      const body = codeOf(node.body);
+      // The parentheses around an object belong to the arrow.
+      const shown = node.body.type === "ObjectExpression" ? `(${body})` : body;
+      returned(node.body, `=> ${shown}`, "=> undefined");
     } else if (
       node.type === "ReturnStatement" ||
       node.type === "ThrowStatement" ||

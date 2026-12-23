@@ -61,34 +61,38 @@ test("cancels a slow request", async () => {
 A score for mistakes that you chose yourself shows that your tests can fail. It doesn't show what they overlook. With `--diff`, the tool plants mistakes of its own in the lines that a diff changes:
 
 ```console
-$ bunx planted-errors --diff main..HEAD
+$ bunx planted-errors --diff main...HEAD
 MISSED src/price.ts:2: `n < 10` became `n <= 10`
+CAUGHT src/price.ts:9: `return known;` became `return undefined`: keeps a price [TypeError] failed, but not at an assertion
 NOT REACHED src/price.ts:14: `=> a ? 1 : 2` became `=> undefined`
-Score: 28 of 30 errors caught (93%)
+Score: 28 of 30 errors caught (93%), 1 of them not at an assertion
   1 missed. The tests ran each of those and passed, so read its line: it is a gap in the tests, unless the code means the same with the error in it
   1 not reached, because no test ran the line
 ```
 
 - **What it plants.** It flips comparisons, `&&` and `||`, arithmetic and booleans, negates conditions, adds 1 to numbers, and drops returned values, thrown errors, fallbacks after `??`, loops, calls and assignments. It reads JavaScript and TypeScript, and names the changed files that it can't read.
 - **How many.** It plants at most 30, one for each changed line before a line gets a second one. `--limit=N` changes that. The text of the lines decides the order, so a second run plants the same mistakes. An estimate of the time comes first.
-- **Which tests.** For each changed file it uses up to three test files that import it, also through other files, or that hold its name in quotes. Those that the diff changes come first. `--test=FILE` names the test files instead.
+- **Which tests.** For each changed file it uses up to three test files that import it, also through other files, or that hold its name in quotes. Those that the diff changes come first. `--test=FILE` names the test files instead. Do that when one of them compares a file's text or checksum with what it was, because such a test catches every mistake without running the code.
+- **What is listed.** Each mistake that no test caught, and each one that only another error than an assertion caught. That can be the sandbox refusing a write, so no test may check for the mistake.
 - **Mistakes that change nothing.** The tool skips one that compiles to the same code. It can't recognise every mistake that leaves the meaning as it was, so it tells you where to look: a test ran the line of each `MISSED` mistake, and no test ran the line of one that was `NOT REACHED`. Only a `MISSED` one can mean the same.
 
-`A..B` is a range as `git diff` takes it. The changed files have to be as they are in `B`. `--diff A` compares `A` with your files, also when you haven't committed them.
+`A...B` is a range as `git diff` takes it. With three dots, it holds what `B` changed since it left `A`. With two dots, it compares the two ends, so it also holds the lines that only `A` changed since then. The changed files have to be as they are in `B`. `--diff A` compares `A` with your files, also when you haven't committed them. A diff that only deletes lines has no score, because there is no line left to plant a mistake in.
 
 ## The sandbox
 
 A mistake can turn a guard round, and then your tests may delete files or start programs that they never touch otherwise. Each run is therefore in a sandbox. It can write only to its copy, and it gets an empty `HOME` and temporary folder.
 
-| System  | Sandbox                                                                            | What a run can't do                                                                              |
-| ------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| Linux   | [`bwrap`](https://github.com/containers/bubblewrap), from the package `bubblewrap` | write elsewhere, use the network, or reach your other programs, such as Docker                   |
-| macOS   | `sandbox-exec`, which macOS contains                                               | write elsewhere, use the network, end your other programs, or start programs outside the sandbox |
-| Windows | none                                                                               | The tool stops unless you pass `--no-sandbox`                                                    |
+| System  | Sandbox                                                                            | What a run can't do                                                                                                                        |
+| ------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Linux   | [`bwrap`](https://github.com/containers/bubblewrap), from the package `bubblewrap` | write elsewhere, use the network, or reach your other programs, such as Docker or an SSH agent                                             |
+| macOS   | `sandbox-exec`, which macOS contains                                               | write elsewhere, use the network, end your other programs, change your settings, or start a job of launchd's or an app outside the sandbox |
+| Windows | none                                                                               | The tool stops unless you pass `--no-sandbox`                                                                                              |
 
 - `--network` lets the runs use the network. On macOS, a test that opens a port needs it too, on localhost as well, because macOS can't give a run a network of its own.
-- `--no-sandbox` runs without one. The tool never does that by itself: without a working sandbox, it stops and says why.
+- `--no-sandbox` runs without one. The tool never does that by itself. It first tries whether the sandbox starts and refuses a write outside, and otherwise it stops and says why.
 - Your files stay readable for the tests in the sandbox.
+- On Linux, a test can use Unix sockets of its own only with `bwrap` 0.11 or later and without `--network`. Otherwise all Unix sockets are closed to it, because it could reach those of your other programs too. With an older `bwrap`, a run can still write to a named pipe that another program reads.
+- On macOS, a run can still lower the priority of your other programs and post notifications. It can't start `ps`, and with `--network`, `curl` fails on HTTPS with a certificate error, while `git` and Bun's `fetch` work.
 
 On Ubuntu 24.04 and later, `bwrap` can fail with `setting up uid map: Permission denied`. Those versions forbid programs to make sandboxes until you allow it with an AppArmor profile for `bwrap` or with `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`.
 
@@ -104,7 +108,7 @@ bun add --dev planted-errors
 
 ```text
 planted-errors [OPTION...] SOURCE TEST PLANTS_JSON [ROOT] [-- TEST_ARGUMENT...]
-planted-errors [OPTION...] --diff A..B [--limit=N] [--test=FILE...] [ROOT] [-- TEST_ARGUMENT...]
+planted-errors [OPTION...] --diff A...B [--limit=N] [--test=FILE...] [ROOT] [-- TEST_ARGUMENT...]
 ```
 
 `ROOT` is the folder that the tool copies. A relative `SOURCE` or `TEST` starts there. `ROOT` defaults to the folder that holds `SOURCE`, or with `--diff` to the repository. Set it to your project's folder, as the `.` in the example does, when the code or its test imports packages or files from outside the source's folder.
@@ -182,7 +186,8 @@ The exit code is 0 when every mistake was caught and 1 when one wasn't. It is 2 
 - If your project is installed in that environment in editable mode, a process that doesn't find the copy first imports the original code, and every mistake is `MISSED`. This happens to a test without the `sys.path` line above, and to a command of your project that a test starts. For such a command, set `PYTHONPATH` to the folder that holds your code, and the tool points it into the copy. An editable install by `scikit-build-core` wins over both. Install the project without `-e` there, which works only when it has no compiled part.
 - unittest counts a test as run when a decorator or `skipTest` skips it. A Python file whose tests are all skipped that way doesn't stop the tool, and every mistake is `MISSED`.
 - If a mistake changes the name of a generated unittest class, its tests are new ones, so their failures don't count as caught. The same happens when the names differ from run to run, as when `parameterized_class` gets a `set`.
-- The copies hold your other files, `.env` included. They're in your temporary folder, and the tool deletes them when it ends or you press Ctrl-C.
+- The copies hold your other files, `.env` included. They're in your temporary folder, and the tool deletes them when it ends or you press Ctrl-C. `kill -9` on the tool leaves them there, and on macOS it leaves the run going too, still in its sandbox.
+- A test gets nothing on standard input.
 - A test changes only its copy when it writes inside `ROOT` through a relative path or a variable such as `PWD`. A test that writes to an absolute path from your code, your tests or `.env`, or to a URL such as `file:///...`, means the original file. The sandbox refuses that, and `--no-sandbox` lets it happen.
 - With `--no-sandbox` or `--network`, every run shares what is outside `ROOT`, such as a database. If a test fails before it cleans up there, what it leaves can make the next result wrong. The last run of the unchanged copy notices this only when the leftovers make a test fail.
 - An absolute symlink, or one that leads out of `ROOT`, stops the run. In a workspace, use the workspace's folder as `ROOT`.

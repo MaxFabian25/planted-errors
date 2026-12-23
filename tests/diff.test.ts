@@ -89,6 +89,33 @@ describe("the changed lines of a diff", () => {
     );
   });
 
+  const unix = process.platform === "win32" ? test.skip : test;
+  unix("a name that Git writes in quotation marks keeps its own lines", () => {
+    commit({ "a.ts": "1\n" });
+    commit({
+      "a.ts": "1\n2\n",
+      'b "x"\\\t\x01ø.ts': "1\n2\n3\n",
+      "c.ts": "1\n",
+    });
+    expect(lines("HEAD~1..HEAD")).toEqual({
+      "a.ts": [2],
+      'b "x"\\\t\x01ø.ts': [1, 2, 3],
+      "c.ts": [1],
+    });
+  });
+
+  test("three dots leave out the lines that only the older side changed", () => {
+    commit({ "a.ts": "1\n2\n3\n4\n5\n6\n7\n8\n" });
+    git("branch", "older");
+    commit({ "a.ts": "1\n2\n3\n4\n5\n6\n7\nmine\n" });
+    git("branch", "newer");
+    git("checkout", "-q", "older");
+    commit({ "a.ts": "theirs\n2\n3\n4\n5\n6\n7\n8\n" });
+    git("checkout", "-q", "newer");
+    expect(lines("older..newer")).toEqual({ "a.ts": [1, 8] });
+    expect(lines("older...newer")).toEqual({ "a.ts": [8] });
+  });
+
   test("one commit is compared with the files, committed or not", () => {
     commit({ "a.ts": "1\n" });
     write({ "a.ts": "1\n2\n" });
@@ -308,6 +335,40 @@ describe("a run on a diff", () => {
     );
     expect(run.lines.at(-1)).toMatch(
       /^ {2}\d+ crashed or stopped the run, with no failed test named$/,
+    );
+  });
+
+  test("an error that no assertion caught counts and is listed with the type of the test's error", () => {
+    commit({
+      "src/box.ts": "export const box = (size: number) => ({ size });\n",
+      "src/box.test.ts":
+        'import { expect, test } from "bun:test";\nimport { box } from "./box.ts";\n' +
+        'test("holds its size", () => { expect(box(3).size).toBe(3); });\n',
+    });
+    const run = plant("--diff", "HEAD~1..HEAD");
+    expect([run.status, run.lines], run.error).toEqual([
+      0,
+      [
+        "CAUGHT src/box.ts:1: `=> ({ size })` became `=> undefined`: holds its size [TypeError] failed, but not at an assertion",
+        "Score: 1 of 1 errors caught (100%), 1 of them not at an assertion",
+      ],
+    ]);
+  });
+
+  test("an error that leaves something outside its copy costs the score", () => {
+    const mark = path.join(root, ".git/left-over");
+    commit({
+      "src/total.ts": TOTAL,
+      "src/total.test.ts":
+        'import { expect, test } from "bun:test";\nimport * as fs from "node:fs";\nimport { total } from "./total.ts";\n' +
+        `const mark = ${JSON.stringify(mark)};\n` +
+        'test("adds a fee", () => { expect(fs.existsSync(mark)).toBe(false); if (total(5) !== 7) fs.writeFileSync(mark, ""); expect(total(5)).toBe(7); });\n',
+    });
+    const run = plant("--diff", "HEAD~1..HEAD", "--no-sandbox");
+    expect(run.status, run.error).toBe(2);
+    expect(run.lines.join("\n")).not.toContain("Score");
+    expect(run.error).toContain(
+      "the unchanged copy passed before the first plant and fails after the last",
     );
   });
 

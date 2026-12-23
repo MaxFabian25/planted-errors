@@ -9,6 +9,8 @@ import {
   PlantError,
   resolved,
 } from "./files.ts";
+import { systemCallFilter } from "./filter.ts";
+import { cutOff } from "./outside.ts";
 
 // The folders of one run. Everything that the run may write is under `scratch`.
 export interface Place {
@@ -24,6 +26,8 @@ export interface Place {
 export interface Sandbox {
   // Whether it mounts the snapshot as the copy, so that nothing has to be copied. Changes then go to `changes`.
   readonly overlay: boolean;
+  // The system calls that a run may make, for the program that starts the sandbox to read from the file handle FILTER.
+  readonly filter: Option.Option<Uint8Array>;
   readonly command: (
     place: Place,
     command: ReadonlyArray<string>,
@@ -37,8 +41,11 @@ export interface Sandbox {
   readonly cpuSeconds: (place: Place) => Option.Option<number>;
 }
 
+const FILTER = 3;
+
 export const unprotected: Sandbox = {
   overlay: false,
+  filter: Option.none(),
   command: (_, command) => command,
   variables: (_, environment) => ({ ...environment }),
   cpuSeconds: () => Option.none(),
@@ -70,35 +77,43 @@ const seconds = (text: string) =>
     0,
   );
 
-// A program can connect to a Unix socket on a read-only disk, and Docker, systemd, tmux and WSL's bridge to Windows then
-// do as it asks outside the sandbox. Their sockets are in /run and /tmp, so a run gets its own.
+// A program can connect to a Unix socket on a read-only disk, and Docker, systemd, tmux, an SSH agent and WSL's bridge to
+// Windows then do as it asks outside the sandbox. A run therefore gets a /run and /tmp of its own, and overlays cut off
+// the rest of the disk. Without overlays it can use no Unix socket at all, and neither can it with the network, because
+// sockets with an abstract name, such as X11's, come with that.
 const bwrap = (
   program: string,
   network: boolean,
   overlay: boolean,
 ): Sandbox => ({
   overlay,
+  filter: systemCallFilter(overlay && !network),
   command: ({ beside, copy, cwd, root, scratch, snapshot }, command) => {
     const names = resolved("/etc/resolv.conf");
+    const temporary = path.dirname(scratch);
+    const own = isUnder(temporary, "/tmp") ? ["/tmp"] : ["/tmp", temporary];
+    const replaced = ["/run", ...own].some((folder) => isUnder(root, folder));
     const shown = [
       ...(network && isUnder(names, "/run") ? [names] : []),
-      ...(isUnder(root, "/tmp") || isUnder(root, "/run") ? [root] : []),
+      ...(replaced ? [root] : []),
     ];
+    const cut = (top: string) =>
+      overlay ? cutOff(top, temporary, beside("empty")) : [];
     return [
       program,
       "--ro-bind",
       "/",
       "/",
+      ...cut("/"),
       "--dev",
       "/dev",
       "--proc",
       "/proc",
       "--tmpfs",
       "/run",
-      "--bind",
-      beside("tmp"),
-      "/tmp",
+      ...own.flatMap((folder) => ["--bind", beside("tmp"), folder]),
       ...shown.flatMap((file) => ["--ro-bind-try", file, file]),
+      ...(replaced ? cut(root) : []),
       "--bind",
       scratch,
       scratch,
@@ -114,6 +129,8 @@ const bwrap = (
         : []),
       "--unshare-all",
       ...(network ? ["--share-net"] : []),
+      "--seccomp",
+      String(FILTER),
       "--die-with-parent",
       "--chdir",
       cwd,
@@ -137,6 +154,10 @@ const bwrap = (
 });
 
 // macOS gives a run no network of its own, so even localhost is the user's and stays closed.
+// launchctl can start or switch off a job of the user's, and no rule on launchd itself stops that. launchd refuses the same
+// request from a program without Apple's entitlement, and macOS kills a copy of launchctl, so it is enough to deny that one.
+// The rules on lsopen, job-creation and appleevent-send are a second lock behind the ones on mach-lookup and launchctl.
+// No test fails without job-creation or appleevent-send alone.
 const seatbelt = (network: boolean): Sandbox => {
   const profile = `(version 1)
 (allow default)
@@ -147,6 +168,7 @@ const seatbelt = (network: boolean): Sandbox => {
 ${network ? '(allow network-outbound (literal "/private/var/run/mDNSResponder"))' : ""}
 (deny mach-lookup)
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.logger") (global-name "com.apple.logd") (global-name "com.apple.system.notification_center") (global-name "com.apple.bsd.dirhelper")${network ? ' (global-name "com.apple.SystemConfiguration.configd") (global-name "com.apple.trustd.agent")' : ""})
+(deny process-exec (literal "/bin/launchctl"))
 (deny job-creation)
 (deny lsopen)
 (deny appleevent-send)
@@ -154,6 +176,7 @@ ${network ? '(allow network-outbound (literal "/private/var/run/mDNSResponder"))
 (allow signal (target same-sandbox))`;
   return {
     overlay: false,
+    filter: Option.none(),
     command: ({ scratch }, command) => [
       SEATBELT,
       "-D",
@@ -176,7 +199,7 @@ export const temporaryFolder = (name: string) =>
 
 // Makes the folders that the sandbox mounts or names.
 export const prepare = ({ beside, copy }: Place, overlay: boolean) => {
-  for (const name of ["home", "tmp"]) {
+  for (const name of ["home", "tmp", "empty"]) {
     fs.mkdirSync(beside(name));
   }
   if (overlay) {
@@ -186,9 +209,34 @@ export const prepare = ({ beside, copy }: Place, overlay: boolean) => {
   }
 };
 
-// Why the sandbox can't run a program here, or none when it can.
+// Opens what a run gets besides its output, for as long as `start` takes. That is no standard input: it can be the user's
+// terminal, and the first run would leave the others nothing to read.
+export const withHandles = <A>(
+  sandbox: Sandbox,
+  { beside }: Place,
+  start: (handles: ReadonlyArray<number>) => A,
+) =>
+  Option.match(sandbox.filter, {
+    onNone: () => start([]),
+    onSome: (filter) => {
+      const file = beside("filter");
+      fs.writeFileSync(file, filter);
+      const handle = fs.openSync(file, "r");
+      try {
+        return start([handle]);
+      } finally {
+        fs.closeSync(handle);
+      }
+    },
+  });
+
+// Writes to the path that it gets, and passes also when that is refused.
+const TRY_TO_WRITE = '(: >"$0") 2>/dev/null; exit 0';
+
+// Why the sandbox can't be used here, or none when it runs a program and keeps it from writing outside.
 const refusal = (sandbox: Sandbox) => {
   const scratch = temporaryFolder("plant-sandbox-");
+  const outside = `${scratch}-outside`;
   try {
     const copy = path.join(scratch, "copy");
     const snapshot = path.join(scratch, "snapshot");
@@ -202,14 +250,29 @@ const refusal = (sandbox: Sandbox) => {
       beside: (name) => path.join(scratch, `copy.${name}`),
     };
     prepare(place, sandbox.overlay);
-    const done = Bun.spawnSync([...sandbox.command(place, ["true"])], {
-      stdout: "ignore",
-      stderr: "pipe",
-    });
-    return done.exitCode === 0
-      ? Option.none()
-      : Option.some(done.stderr.toString().trim());
+    const command = sandbox.command(place, [
+      "/bin/sh",
+      "-c",
+      TRY_TO_WRITE,
+      outside,
+    ]);
+    const done = withHandles(sandbox, place, (handles) =>
+      Bun.spawnSync([...command], {
+        stdio: ["ignore", "ignore", "pipe", ...handles],
+      }),
+    );
+    if (done.exitCode !== 0) {
+      return Option.some(
+        `The sandbox doesn't start here: ${done.stderr?.toString().trim() ?? ""}`,
+      );
+    }
+    return fs.existsSync(outside)
+      ? Option.some(
+          "The sandbox starts here but doesn't hold: a program in it could write a file outside its folder.",
+        )
+      : Option.none();
   } finally {
+    fs.rmSync(outside, { force: true });
     deleteFolder(scratch);
   }
 };
@@ -241,7 +304,7 @@ export const openSandbox = (network: boolean) =>
         if (Option.isNone(refused)) return sandbox;
         reason = refused.value;
       }
-      throw new Error(`The sandbox doesn't start here: ${reason}\n${WITHOUT}`);
+      throw new Error(`${reason}\n${WITHOUT}`);
     },
     catch: (error) => new PlantError({ message: message(error) }),
   });

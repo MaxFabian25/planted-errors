@@ -40,6 +40,7 @@ import {
   prepare,
   temporaryFolder,
   unprotected,
+  withHandles,
 } from "./sandbox.ts";
 import { runScript, splitLines, Stdio } from "./stdio.ts";
 
@@ -56,10 +57,10 @@ const usage = ({
 }: Program) => `Plant one defect at a time in a copy of a source file and run its test file on each copy.
 
 Usage: ${command} [OPTION...] SOURCE TEST PLANTS_JSON [ROOT] [-- TEST_ARGUMENT...]
-       ${command} [OPTION...] --diff A..B [--limit=N] [--test=FILE...] [ROOT] [-- TEST_ARGUMENT...]
+       ${command} [OPTION...] --diff A...B [--limit=N] [--test=FILE...] [ROOT] [-- TEST_ARGUMENT...]
 
 Options, all before \`--\`:
-  --diff A..B        Choose the errors: plant them in the JavaScript and TypeScript lines that the diff changes.
+  --diff A...B       Choose the errors: plant them in the JavaScript and TypeScript lines that the diff changes.
   --limit=N          Plant at most N errors of the diff. The default is ${String(DEFAULT_LIMIT)}.
   --test=FILE        Use this test file for every file of the diff. Give it again for more files.
   --python=PROGRAM   Run a .py TEST with this interpreter. The default is ROOT/.venv's, or else python3 on your PATH.
@@ -69,14 +70,16 @@ Options, all before \`--\`:
   --lint-control=RULE  Check first that a linter TEST sees a known violation.
 
 THE SANDBOX. Each run, the unchanged copy's included, can write only to its own copy, and it gets an empty HOME and
-temporary folder. On Linux, bwrap gives it a network, processes and a /run of its own too, so it reaches neither the
-internet nor a program of yours, such as Docker. On macOS, sandbox-exec denies the network, signals to other programs and
-starting programs outside the sandbox. A test there that opens a port, on localhost too, needs --network, because macOS has
-no separate network to give it. Your files stay readable on both. Without a working sandbox, as on Windows, the tool
-stops, and only --no-sandbox runs the tests.
+temporary folder, and nothing on standard input. On Linux, bwrap gives it a network, processes and a /run of its own too
+and cuts off sockets elsewhere, so it reaches neither the internet nor a program of yours, such as Docker or an SSH agent.
+It can use Unix sockets of its own only with bwrap 0.11 or later and without --network. On macOS, sandbox-exec denies the
+network, signals to other programs, changes to your settings, and starting a job of launchd's or an app. A test there that
+opens a port, on localhost too, needs --network, because macOS has no separate network to give it. Your files stay readable
+on both. Without a working sandbox, as on Windows, the tool stops, and only --no-sandbox runs the tests.
 
-ERRORS FROM A DIFF. A..B is a range as \`git diff\` takes it, and the changed files must be as they are in B. A alone
-compares A with your files, which leaves out files that Git doesn't track. ROOT defaults to the repository. The tool
+ERRORS FROM A DIFF. A...B is a range as \`git diff\` takes it: what B changed since it left A. A..B compares the two ends, so
+it also holds the lines that only A changed since. The changed files must be as they are in B. A alone compares A with your
+files, which leaves out files that Git doesn't track. ROOT defaults to the repository. The tool
 flips comparisons, \`&&\` and \`||\`, arithmetic and booleans, negates conditions, adds 1 to numbers, and drops returned
 values, thrown errors, fallbacks after \`??\`, loops, calls and assignments. It skips tests, generated files, types, console
 calls and errors that compile to the same code. It picks one error per changed line before it gives a line a second one, in
@@ -89,6 +92,9 @@ It prints one line for each error that no test caught, as FILE:LINE, and one sco
                  meaning as it was. The tool can't tell those apart, so read the line. They count as not caught.
   NOT REACHED    No test ran the line.
   CRASHED, TIMED OUT, OUT OF MEMORY   As below.
+  CAUGHT         Tests failed, but not at an assertion, for example because the sandbox refused a write. It counts as
+                 caught. An error that an assertion caught has no line.
+A test that compares a file's text or checksum catches every error there. Name another one with --test.
 
 ERRORS OF YOUR OWN. PLANTS_JSON holds a list of [label, old, new] or [label, old, new, file]: each plant replaces the one
 place where \`old\` occurs in SOURCE (or in \`file\`, a path relative to ROOT) with \`new\`. To name the test that has to
@@ -916,7 +922,7 @@ const isCalled = (name: string, wanted: string) =>
 // The line for a run with failed tests, and whether it counts as caught. A plant that names the test it is aimed at
 // counts only when that test failed.
 const caught = (
-  { label, aim }: PlantEntry,
+  { label, aim }: Pick<PlantEntry, "label" | "aim">,
   failures: ReadonlyArray<Failure>,
   ending = "",
 ) => {
@@ -1295,20 +1301,20 @@ const run = (
         // One file takes both streams, so the output keeps the order TEST wrote it in.
         const fd = fs.openSync(outputFile, "w");
         try {
-          return Bun.spawn([...command], {
-            // An overlay is mounted only once the sandbox runs, which then goes to `cwd` itself.
-            cwd: sandbox.overlay ? scratch : cwd,
-            env: sandbox.variables(
-              place,
-              testEnvironment(machine.environment, root, copy, cwd),
-            ),
-            stdin: "inherit",
-            stdout: fd,
-            stderr: fd,
-            // A process group of its own, so that Ctrl-C reaches only the tool and `stop` can end all that TEST started.
-            // Windows has no process groups.
-            detached: process.platform !== "win32",
-          });
+          return withHandles(sandbox, place, (handles) =>
+            Bun.spawn([...command], {
+              // An overlay is mounted only once the sandbox runs, which then goes to `cwd` itself.
+              cwd: sandbox.overlay ? scratch : cwd,
+              env: sandbox.variables(
+                place,
+                testEnvironment(machine.environment, root, copy, cwd),
+              ),
+              stdio: ["ignore", fd, fd, ...handles],
+              // A process group of its own, so that Ctrl-C reaches only the tool and `stop` can end all that TEST started.
+              // Windows has no process groups.
+              detached: process.platform !== "win32",
+            }),
+          );
         } finally {
           fs.closeSync(fd);
         }
@@ -2099,7 +2105,11 @@ const plantDiff = Effect.fnUntraced(function* (
       }
       if (failures.length > 0) {
         counts.caught += 1;
-        counts.unasserted += missedAssertions(failures) ? 1 : 0;
+        const found = caught({ label: place, aim: Option.none() }, failures);
+        if (found.unasserted) {
+          counts.unasserted += 1;
+          yield* stdio.out(`${found.line}\n`);
+        }
       } else if (broken !== "") {
         counts.broken += 1;
         yield* stdio.out(`${broken}\n`);
