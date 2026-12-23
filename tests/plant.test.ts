@@ -881,7 +881,10 @@ describe("the folder and variables a test gets", () => {
         "n * 2;\n",
         `n * 2;\nrequire("node:fs").chmodSync(${JSON.stringify(tmp)}, 0o500);\n`,
       ];
-      const run = plant([locks], [], { env: { TMPDIR: tmp } });
+      const run = plant([locks], [], {
+        env: { TMPDIR: tmp },
+        flags: OUT,
+      });
       fs.chmodSync(tmp, 0o700);
       expect([run.status, run.lines], run.error).toEqual([
         1,
@@ -1122,7 +1125,7 @@ describe("plant with scripts and Effect code", () => {
     const run = await plantWith([TRIPLED], {}, { flags: ["one", "too many"] });
     expect(run.status).toBe(2);
     expect(run.lines).toContain(
-      "Usage: bun other.mjs [--keep-git] [--lint-control=RULE] SOURCE TEST PLANTS_JSON [ROOT] [-- TEST_ARGUMENT...]",
+      "Usage: bun other.mjs [OPTION...] SOURCE TEST PLANTS_JSON [ROOT] [-- TEST_ARGUMENT...]",
     );
   });
 
@@ -1810,7 +1813,7 @@ describe("a Python test file", () => {
       ],
       [
         `import io\n${UNITTEST_CLASS}tests = unittest.defaultTestLoader.loadTestsFromTestCase(Value)\npassed = unittest.TextTestRunner(stream=io.StringIO()).run(tests).wasSuccessful()\n${fails}`,
-        "test_double",
+        "test_double [AssertionError]",
       ],
     ] as const) {
       writeTest(FIND_SOURCE + text);
@@ -2363,8 +2366,8 @@ describe("a Python test file", () => {
           expect([run.status, run.lines], run.error).toEqual([
             0,
             [
-              `CAUGHT triples: ${name} [AssertionError] failed`,
-              "1 of 1 plants caught",
+              `CAUGHT triples: ${name} [KeyError] failed, but not at an assertion`,
+              "1 of 1 plants caught, 1 of them not at an assertion",
             ],
           ]);
         }
@@ -2557,8 +2560,8 @@ describe("a Python test file", () => {
       expect([renamed.status, renamed.lines], renamed.error).toEqual([
         0,
         [
-          "CAUGHT renames: test_double [AssertionError] failed",
-          "1 of 1 plants caught",
+          "CAUGHT renames: test_double [AttributeError] failed, but not at an assertion",
+          "1 of 1 plants caught, 1 of them not at an assertion",
         ],
       ]);
     });
@@ -2761,6 +2764,7 @@ describe("a test file for Vitest", () => {
         "--reporter=junit",
         `--outputFile=${written}`,
       ],
+      { flags: OUT },
     );
     expect([run.status, run.lines], run.error).toEqual(caught);
     expect(fs.readFileSync(written, "utf8")).toContain("<testsuites");

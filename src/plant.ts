@@ -1625,7 +1625,7 @@ const measure = Effect.fnUntraced(function* (
   }
   if (!baseline.passed) {
     const inSandbox =
-      bench.sandbox === unprotected
+      bench.sandbox === unprotected || Option.isSome(result.stopped)
         ? ""
         : `\nIt ran in the sandbox, with an empty HOME, and could write only to its copy. ${NETWORK} opens the network, and ${NO_SANDBOX} runs it without a sandbox.`;
     return yield* new Halt({

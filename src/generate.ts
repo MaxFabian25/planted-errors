@@ -79,7 +79,6 @@ const childrenOf = (node: Ast.Node): ReadonlyArray<Ast.Node> =>
 const skipped = (node: Ast.Node) =>
   (node.type.startsWith("TS") && !RUNS.has(node.type)) ||
   node.type === "ImportDeclaration" ||
-  ("declare" in node && node.declare === true) ||
   // A log line rarely has a test, and rarely needs one.
   (node.type === "CallExpression" &&
     node.callee.type === "MemberExpression" &&
