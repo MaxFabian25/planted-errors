@@ -209,8 +209,12 @@ describe("a run on a diff", () => {
     expect(run.error).toContain(
       "Nothing planted in 1 file with no JavaScript or TypeScript: README.md\n",
     );
-    expect(run.error).toContain(
-      "Planting 7 of the 7 errors that the changed lines in 1 file can hold.",
+    expect(run.error).toMatch(
+      /^Planting 7 of the 7 errors that the changed lines in 1 file can hold\. That takes up to about \d+\.\d s\.$/m,
+    );
+    // Windows has no reader for a run's memory.
+    expect(run.error.includes("only the limit of 120 s stops")).toBe(
+      process.platform === "win32",
     );
     expect(plant("--diff", "HEAD~1..HEAD", "--limit=3").lines).toEqual(
       plant("--diff=HEAD~1..HEAD", "--limit", "3", root).lines,
@@ -237,8 +241,13 @@ describe("a run on a diff", () => {
     expect(run.lines).toContain(
       "NOT REACHED src/cached.ts:8: `=> -n` became `=> undefined`",
     );
-    expect(run.lines.at(-1)).toMatch(
-      /^ {2}\d+ not reached, because no test ran the line$/,
+    // Each kind has its line under the score, also when there is only one of it.
+    const count = (start: string) =>
+      run.lines.filter((line) => line.startsWith(start)).length;
+    expect(count("MISSED ")).toBe(1);
+    expect(run.lines.at(-2)).toStartWith("  1 missed. ");
+    expect(run.lines.at(-1)).toBe(
+      `  ${String(count("NOT REACHED "))} not reached, because no test ran the line`,
     );
   });
 
