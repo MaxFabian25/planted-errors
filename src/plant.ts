@@ -581,7 +581,9 @@ const bloodError = ({
     : {
         error:
           stop === "Failed"
-            ? (splitLines(detail)[0] ?? "").replace(/^blood failure: /, "")
+            ? (/^(?:blood \w+: )?(.*?)(?: in \S+ at \S+)?$/m.exec(
+                detail,
+              )?.[1] ?? "")
             : stop.toLowerCase(),
         asserted: false,
       };

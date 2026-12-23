@@ -111,11 +111,11 @@ describe("a Blood test file", () => {
     );
     expect(lines).toEqual([
       "CAUGHT rounds down: price.a page that is partly full counts [assertion] failed",
-      "CAUGHT traps below zero: price.a page that is partly full counts [assertion] failed",
-      "CAUGHT never halves: price.halves [assertion] failed",
+      "CAUGHT traps below zero: price.a page that is partly full counts [integer_overflow] failed, but not at an assertion",
+      "CAUGHT never halves: price.halves [timeout] failed, but not at an assertion",
       'CAUGHT nothing costs something: price.says "free" for nothing: 0 øre [assertion] failed',
-      'CAUGHT runs out of stack: price.says "free" for nothing: 0 øre [assertion] failed',
-      "5 of 5 plants caught",
+      'CAUGHT runs out of stack: price.says "free" for nothing: 0 øre [crash] failed, but not at an assertion',
+      "5 of 5 plants caught, 3 of them not at an assertion",
     ]);
     expect(status).toBe(0);
     expect(fs.readFileSync(path.join(root, "price.blood"), "utf8")).toBe(PRICE);
