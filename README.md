@@ -76,7 +76,9 @@ Score: 28 of 30 errors caught (93%), 1 of them not at an assertion
 - **What is listed.** Each mistake that no test caught, and each one that only another error than an assertion caught. That can be the sandbox refusing a write, so no test may check for the mistake.
 - **Mistakes that change nothing.** The tool skips one that compiles to the same code. It can't recognise every mistake that leaves the meaning as it was, so it tells you where to look: a test ran the line of each `MISSED` mistake, and no test ran the line of one that was `NOT REACHED`. Only a `MISSED` one can mean the same.
 
-`A...B` is a range as `git diff` takes it. With three dots, it holds what `B` changed since it left `A`. With two dots, it compares the two ends, so it also holds the lines that only `A` changed since then. The changed files have to be as they are in `B`. `--diff A` compares `A` with your files, also when you haven't committed them. A diff that only deletes lines has no score, because there is no line left to plant a mistake in.
+`A...B` is a range as `git diff` takes it. With three dots, it holds what `B` changed since it left `A`. With two dots, it compares the two ends, so it also holds the lines that only `A` changed since then. The changed files have to be as they are in `B`. `--diff A` compares `A` with your files, also when you haven't committed them.
+
+The score never covers a deleted line, because there is no line left to plant a mistake in. The tool names each place in your code where the diff only deletes lines, so that you can plant a mistake of your own where a guard went. It also names the code files that Git takes for binary, because Git shows no lines of those.
 
 ## The sandbox
 

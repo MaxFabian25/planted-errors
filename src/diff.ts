@@ -38,10 +38,16 @@ const nameIn = (header: string) => {
 
 const HUNK = /^@@ -\S+ \+(\d+)(?:,(\d+))? @@/;
 
-// The lines that a diff adds or changes, by file, from the output of `git diff --unified=0`.
+// What a diff does to a file that it keeps, with the line numbers of the newer side.
+interface Change {
+  readonly lines: Set<number>; // added or changed
+  readonly lost: Array<number>; // each line that lines were only deleted after, or 0 for the start of the file
+}
+
+// The changes by file, from the output of `git diff --unified=0`.
 export const changedLines = (diff: string) => {
-  const files = new Map<string, Set<number>>();
-  let lines = new Set<number>();
+  const files = new Map<string, Change>();
+  let change: Change = { lines: new Set(), lost: [] };
   // The lines of the current hunk that are still to come. One of them can look like a header.
   let left = 0;
   for (const line of diff.split("\n")) {
@@ -53,40 +59,59 @@ export const changedLines = (diff: string) => {
     if (hunk) {
       const first = Number(hunk[1]);
       left = Number(hunk[2] ?? 1);
-      for (let at = first; at < first + left; at += 1) lines.add(at);
+      for (let at = first; at < first + left; at += 1) change.lines.add(at);
+      if (left === 0) change.lost.push(first);
     } else if (line.startsWith("+++ ")) {
-      lines = new Set();
-      files.set(nameIn(line.slice("+++ ".length)).slice("b/".length), lines);
+      change = { lines: new Set(), lost: [] };
+      files.set(nameIn(line.slice("+++ ".length)).slice("b/".length), change);
     }
   }
   return files;
 };
 
-// The changed lines of each file under ROOT. The files in ROOT have to be those of the diff's newer side.
+// The files that Git shows no lines of, from the output of `git diff --numstat -z`. It gives a renamed file's two names
+// after an empty one.
+const binaryFiles = (numstat: string) => {
+  const parts = numstat.split("\0");
+  return parts.flatMap((part, at) => {
+    if (!part.startsWith("-\t-\t")) return [];
+    return part.slice("-\t-\t".length) || (parts[at + 2] ?? []);
+  });
+};
+
+// What the diff does to the files under ROOT, which have to be those of its newer side.
 export const readDiff = (root: string, range: string) => {
   if (range === "" || range.startsWith("-")) {
     throw new Error(`"${range}" names no commits`);
   }
   const [, newer] = /\.\.\.?([^.].*)?$/.exec(range) ?? [];
   const isRange = /\.\.\.?/.test(range);
-  const files = changedLines(
+  const diff = (...options: ReadonlyArray<string>) =>
     git(
       root,
       "diff",
-      "--unified=0",
       "--no-color",
       "--no-ext-diff",
       "--no-textconv",
       "--find-renames",
-      "--diff-filter=d",
       "--relative",
-      "--src-prefix=a/",
-      "--dst-prefix=b/",
+      ...options,
       range,
       "--",
       ".",
+    );
+  const files = changedLines(
+    diff(
+      "--unified=0",
+      "--diff-filter=d",
+      "--src-prefix=a/",
+      "--dst-prefix=b/",
     ),
   );
+  const binary = binaryFiles(diff("--numstat", "-z", "--diff-filter=d"));
+  const deleted = diff("--name-only", "-z", "--diff-filter=D")
+    .split("\0")
+    .filter((file) => file !== "");
   if (isRange && files.size > 0) {
     const other = git(
       root,
@@ -104,7 +129,7 @@ export const readDiff = (root: string, range: string) => {
       );
     }
   }
-  return files;
+  return { files, binary, deleted };
 };
 
 const TEST = /[._](?:test|spec)\.[cm]?[jt]sx?$/;

@@ -95,6 +95,8 @@ It prints one line for each error that no test caught, as FILE:LINE, and one sco
   CAUGHT         Tests failed, but not at an assertion, for example because the sandbox refused a write. It counts as
                  caught. An error that an assertion caught has no line.
 A test that compares a file's text or checksum catches every error there. Name another one with --test.
+The score never covers a deleted line. On stderr, the tool names the places where the diff only deletes code, the files that
+it can't read, and those that Git takes for binary.
 
 ERRORS OF YOUR OWN. PLANTS_JSON holds a list of [label, old, new] or [label, old, new, file]: each plant replaces the one
 place where \`old\` occurs in SOURCE (or in \`file\`, a path relative to ROOT) with \`new\`. To name the test that has to
@@ -1958,16 +1960,35 @@ const plantDiff = Effect.fnUntraced(function* (
     options.positional[0] ??
       (yield* attempt(() => repositoryOf(process.cwd()))),
   );
-  const changed = yield* attempt(() => readDiff(root, range));
+  const {
+    files: changed,
+    binary,
+    deleted,
+  } = yield* attempt(() => readDiff(root, range));
   const sources = new Map<string, string>();
   const leftOut = new Map<string, Array<string>>();
   const all: Array<Generated> = [];
-  for (const [file, lines] of changed) {
+  const isCode = (file: string) => reasonToSkip(file, "") === undefined;
+  const lostPlaces = deleted
+    .filter(isCode)
+    .map((file) => `${file} (the whole file)`);
+  for (const file of binary) {
+    const reason = "content that Git takes for binary";
+    if (isCode(file)) {
+      leftOut.set(reason, [...(leftOut.get(reason) ?? []), file]);
+    }
+  }
+  for (const [file, { lines, lost }] of changed) {
     const full = path.join(root, file);
-    if (lines.size === 0 || !isFile(full)) continue;
+    if (!isFile(full)) continue;
     // What isn't text holds no code either, so its broken characters don't matter.
     const source = fs.readFileSync(full, "utf8");
     let reason = reasonToSkip(file, source);
+    if (reason === undefined && lost.length > 0) {
+      const at = unique(lost.map((line) => String(Math.max(1, line))));
+      lostPlaces.push(`${file}:${at.join(",")}`);
+    }
+    if (lines.size === 0) continue;
     if (reason === undefined) {
       const found = yield* Effect.result(
         attempt(() => errorsIn(file, source, lines)),
@@ -1986,6 +2007,11 @@ const plantDiff = Effect.fnUntraced(function* (
   for (const [reason, names] of leftOut) {
     yield* stdio.err(
       `Nothing planted in ${files(names.length)} with ${reason}: ${some(names)}\n`,
+    );
+  }
+  if (lostPlaces.length > 0) {
+    yield* stdio.err(
+      `The score covers no deleted line. The diff only deletes lines at these places, so plant an error of your own where a guard went: ${lostPlaces.join(" ")}\n`,
     );
   }
   const picked = pick(all, sources, options.limit);
@@ -2089,7 +2115,9 @@ const plantDiff = Effect.fnUntraced(function* (
         const results = one.runner.read(planted, one.result);
         failures = one.newlyFailed(results);
         const { stopped } = planted;
+        // A run that passed names a failed test only in what the code printed.
         if (
+          !results.passed &&
           failures.length > 0 &&
           (results.finished || Option.isSome(stopped))
         ) {

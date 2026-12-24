@@ -61,7 +61,10 @@ const plant = (...args: ReadonlyArray<string>) => {
 
 const lines = (range: string) =>
   Object.fromEntries(
-    [...readDiff(root, range)].map(([file, changed]) => [file, [...changed]]),
+    [...readDiff(root, range).files].map(([file, change]) => [
+      file,
+      [...change.lines],
+    ]),
   );
 
 describe("the changed lines of a diff", () => {
@@ -85,7 +88,7 @@ describe("the changed lines of a diff", () => {
     const diff =
       "--- a/a.ts\n+++ b/a.ts\n@@ -1 +1,2 @@\n--- a/b.ts\n+++ b/b.ts\n+@@ -1 +9 @@\n@@ -9,0 +10 @@\n+x\n";
     expect(changedLines(diff)).toEqual(
-      new Map([["a.ts", new Set([1, 2, 10])]]),
+      new Map([["a.ts", { lines: new Set([1, 2, 10]), lost: [] }]]),
     );
   });
 
@@ -137,7 +140,7 @@ describe("the changed lines of a diff", () => {
     commit({});
     commit({ "a.ts": "1\n", "app/b.ts": "1\n" });
     expect([
-      ...readDiff(path.join(root, "app"), "HEAD~1..HEAD").keys(),
+      ...readDiff(path.join(root, "app"), "HEAD~1..HEAD").files.keys(),
     ]).toEqual(["b.ts"]);
   });
 
@@ -353,6 +356,84 @@ describe("a run on a diff", () => {
         "Score: 1 of 1 errors caught (100%), 1 of them not at an assertion",
       ],
     ]);
+  });
+
+  test("a passing test that prints a line like a failed one's catches nothing", () => {
+    // Bun writes such a line for a failed test, and a script of its own writes the second kind.
+    commit({
+      "src/lines.ts":
+        'export const line = (ok: boolean) => (ok ? "(pass) x" : "(fail) x\\nFAIL  x");\n',
+      "src/lines.test.ts":
+        'import { expect, test } from "bun:test";\nimport { line } from "./lines.ts";\n' +
+        'test("prints", () => { console.log("\\n" + line(true)); expect(line(true)).toContain("x"); });\n',
+      "tests/script.ts":
+        'import { line } from "../src/lines.ts";\nconsole.log(line(true));\nif (!line(true)) process.exit(1);\n',
+    });
+    // The other error returns nothing, which fails the test and crashes the script.
+    for (const [file, caught] of [
+      ["src/lines.test.ts", 1],
+      ["tests/script.ts", 0],
+    ] as const) {
+      const run = plant("--diff", "HEAD~1..HEAD", `--test=${file}`);
+      expect(run.lines, run.error).toContain(
+        "MISSED src/lines.ts:1: `ok` became `!(ok)`",
+      );
+      expect(run.lines.join("\n")).toContain(
+        `Score: ${String(caught)} of 2 errors caught`,
+      );
+    }
+  });
+
+  test("an error that ends the run early is no catch, also when a test had failed", () => {
+    commit({
+      "src/state.ts": "export const ready = true;\n",
+      "src/state.test.ts":
+        'import { expect, test } from "bun:test";\nimport { ready } from "./state.ts";\n' +
+        'test("is ready", () => { expect(ready).toBe(true); });\n' +
+        'test("goes on", () => { if (!ready) process.exit(1); });\n',
+    });
+    const run = plant("--diff", "HEAD~1..HEAD");
+    expect(run.lines.join("\n"), run.error).toMatch(
+      /^CRASHED src\/state\.ts:1: `true` became `false`; bun test ended early/,
+    );
+    expect(run.lines).toContain("Score: 0 of 1 errors caught (0%)");
+  });
+
+  test("it names the code that the score leaves out: deleted lines, and what Git takes for binary", () => {
+    // Long enough for Git to see that the file was renamed.
+    const odd = Array.from(
+      { length: 40 },
+      (_, at) => `export const odd${String(at)} = ${String(at)};\n`,
+    ).join("");
+    commit({
+      "src/kept.ts":
+        "first();\nexport const a = 1;\nexport const b = 1;\nsecond();\nthird();\nexport const c = 1;\n",
+      "src/gone.ts": "guard();\n",
+      "src/gone.test.ts": "guard();\n",
+      "src/odd.ts": odd,
+      "notes.md": "one\ntwo\n",
+      ".gitattributes": "src/odd.ts -diff\nlogo.png -diff\n",
+    });
+    fs.rmSync(path.join(root, "src/gone.ts"));
+    fs.rmSync(path.join(root, "src/gone.test.ts"));
+    git("mv", "src/odd.ts", "src/odder.ts");
+    commit({
+      "src/kept.ts":
+        "export const a = 1;\nexport const b = 1;\nexport const c = 1;\n",
+      "src/odder.ts": `${odd}export const more = 1;\n`,
+      "src/new.ts": "export const d = 1;\n",
+      "logo.png": "x",
+      "notes.md": "one\n",
+      ".gitattributes": "src/odd*.ts -diff\nlogo.png -diff\n",
+    });
+    const run = plant("--diff", "HEAD~1..HEAD");
+    expect(run.error).toContain(
+      "The score covers no deleted line. The diff only deletes lines at these places, so plant an error of your own where a guard went: src/gone.ts (the whole file) src/kept.ts:1,2\n",
+    );
+    expect(run.error).toContain(
+      "Nothing planted in 1 file with content that Git takes for binary: src/odder.ts\n",
+    );
+    expect(run.lines, run.error).toContain("Score: 0 of 1 errors caught (0%)");
   });
 
   test("an error that leaves something outside its copy costs the score", () => {

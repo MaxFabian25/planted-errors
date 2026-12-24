@@ -27,7 +27,8 @@ const AF_UNIX = 1;
 const AF_INET = 2;
 const AF_INET6 = 10;
 const AF_NETLINK = 16;
-const SOCK_DGRAM = 2;
+const SOCK_STREAM = 1;
+const SOCK_SEQPACKET = 5;
 const EAFNOSUPPORT = 97;
 const ENOSYS = 38;
 
@@ -77,14 +78,16 @@ export const systemCallFilter = (unixSockets: boolean) =>
             ...families.flatMap((family) => when(family, [ALLOW])),
             refuse(EAFNOSUPPORT),
           ]),
-          // A pair of datagram sockets can send to any name.
+          // A pair of datagram sockets can send to any name, and Linux makes one for SOCK_RAW too.
           ...(unixSockets
             ? []
             : when(socketpair, [
                 load(argument(1)),
                 and(0xf),
-                ...when(SOCK_DGRAM, [refuse(EAFNOSUPPORT)]),
-                ALLOW,
+                ...[SOCK_STREAM, SOCK_SEQPACKET].flatMap((type) =>
+                  when(type, [ALLOW]),
+                ),
+                refuse(EAFNOSUPPORT),
               ])),
           ALLOW,
         ]),

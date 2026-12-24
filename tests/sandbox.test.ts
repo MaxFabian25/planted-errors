@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { deleteFolder } from "../src/files.ts";
+import { cutOff } from "../src/outside.ts";
 import { splitLines } from "../src/stdio.ts";
 
 const SCRIPT = path.resolve(import.meta.dirname, "../src/plant.ts");
@@ -68,9 +69,11 @@ const plant = (
   body: string,
   options: ReadonlyArray<string> = [],
   env: Readonly<Record<string, string | undefined>> = {},
+  // A command to start the tool with.
+  within: ReadonlyArray<string> = [],
 ) => {
   writeTest(body);
-  const done = Bun.spawnSync(command(options), {
+  const done = Bun.spawnSync([...within, ...command(options)], {
     cwd: root,
     env: { ...process.env, ...env },
     stdin: Buffer.from("typed by the user"),
@@ -262,6 +265,105 @@ describe("a run in the sandbox", () => {
     },
   );
 
+  // Starts a command where `disk` is mounted on `at`. It mounts as root of a namespace, and then goes on as the user, because
+  // root can list any folder. Ubuntu lets no bwrap start another one, so this uses unshare.
+  const withMount = (disk: string, at: string) => [
+    "unshare",
+    "--user",
+    "--map-root-user",
+    "--mount",
+    "sh",
+    "-c",
+    'mount --bind "$1" "$2" && shift 2 && exec "$@"',
+    "sh",
+    disk,
+    at,
+    "unshare",
+    "--user",
+    `--map-user=${String(process.getuid?.())}`,
+    `--map-group=${String(process.getgid?.())}`,
+  ];
+  // Some systems let no program do that. The next test then checks the same with a made-up list of mounts.
+  const canMount =
+    platform === "linux" &&
+    Bun.spawnSync([
+      ...withMount(import.meta.dirname, import.meta.dirname),
+      "bwrap",
+      "--ro-bind",
+      "/",
+      "/",
+      "--unshare-all",
+      "true",
+    ]).exitCode === 0;
+
+  test.skipIf(!canMount)(
+    "it reaches no socket in a home folder that is a mount under a folder that can't be listed",
+    () => {
+      const folder = path.join(outside, `sandbox-probe-${String(process.pid)}`);
+      const disk = path.join(folder, "disk");
+      const homes = path.join(folder, "homes");
+      // The kernel writes the space in its list of mounts as \040.
+      const home = path.join(homes, "my home");
+      fs.mkdirSync(disk, { recursive: true });
+      fs.mkdirSync(home, { recursive: true });
+      const server = Bun.listen({
+        unix: path.join(disk, "socket"),
+        socket: { data() {} },
+      });
+      fs.chmodSync(homes, 0o311);
+      try {
+        for (const [reached, options] of [
+          [true, ["--no-sandbox"]],
+          [false, []],
+        ] as const) {
+          const run = plant(
+            `${REACH}\n  expect(await connects(${JSON.stringify(path.join(home, "socket"))})).toBe(${String(reached)});`,
+            options,
+            {},
+            withMount(disk, home),
+          );
+          expect([run.status, run.lines], run.error).toEqual(CAUGHT);
+        }
+      } finally {
+        server.stop(true);
+        fs.chmodSync(homes, 0o700);
+        deleteFolder(folder);
+      }
+    },
+  );
+
+  linux(
+    "it cuts off each folder that it can, whatever is mounted where",
+    () => {
+      const at = (name: string) => path.join(base, "machine", name);
+      for (const name of [
+        "auto/me",
+        "auto/idle",
+        "boot/efi",
+        "homes/me",
+        "homes/disk",
+        "srv",
+      ]) {
+        fs.mkdirSync(at(name), { recursive: true });
+      }
+      fs.chmodSync(at("homes"), 0o311);
+      const kinds = new Map([
+        [at("auto"), "autofs"],
+        [at("auto/me"), "nfs4"],
+        [at("boot"), "vfat"],
+        [at("homes/disk"), "ext4"],
+        [at("hidden"), "ext4"], // a mount that a later one hides
+      ]);
+      const options = cutOff(at(""), "/tmp", "/empty", kinds, at("homes/me"));
+      fs.chmodSync(at("homes"), 0o700);
+      expect(
+        options
+          .filter((_, index) => options[index - 1] === "--ro-overlay")
+          .sort(),
+      ).toEqual([at("auto/me"), at("homes/disk"), at("homes/me"), at("srv")]);
+    },
+  );
+
   linux(
     "it can use a Unix socket of its own where bwrap can lay overlays",
     () => {
@@ -298,9 +400,12 @@ describe("a run in the sandbox", () => {
   const [AF_UNIX, SOCK_STREAM, SOCK_DGRAM] = [1, 1, 2];
   const pair = ptr(new Int32Array(2));
   expect(errorOf(symbols.socket(AF_UNIX, SOCK_STREAM, 0))).toBe(${String(own)} ? 0 : EAFNOSUPPORT);
-  expect(symbols.socketpair(AF_UNIX, SOCK_STREAM, 0, pair)).toBe(0);
-  const CLOEXEC = 0o2000000;
-  expect(errorOf(symbols.socketpair(AF_UNIX, SOCK_DGRAM | CLOEXEC, 0, pair))).toBe(${String(own)} ? 0 : EAFNOSUPPORT);`;
+  const [CLOEXEC, SOCK_SEQPACKET] = [0o2000000, 5];
+  for (const type of [SOCK_STREAM, SOCK_SEQPACKET])
+    expect(symbols.socketpair(AF_UNIX, type | CLOEXEC, 0, pair)).toBe(0);
+  // Linux makes a datagram pair for SOCK_RAW.
+  for (const type of [SOCK_DGRAM, SOCK_RAW])
+    expect([type, errorOf(symbols.socketpair(AF_UNIX, type | CLOEXEC, 0, pair))]).toEqual([type, ${String(own)} ? 0 : EAFNOSUPPORT]);`;
       for (const [own, options] of [
         [overlays, []],
         [false, ["--network"]],

@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 
 const isBelow = (file: string, folder: string) =>
@@ -36,41 +37,60 @@ const mayEnter = (folder: string) => {
   }
 };
 
-const entriesOf = (folder: string) => {
+const namesIn = (folder: string) => {
   try {
-    return fs.readdirSync(folder, { withFileTypes: true });
+    return fs.readdirSync(folder);
   } catch {
     return []; // a folder that the user can enter but not list
+  }
+};
+
+const statusOf = (file: string) => {
+  try {
+    return fs.lstatSync(file);
+  } catch {
+    return undefined; // such as a mount that a later one hides
   }
 };
 
 // The options of bwrap that cut the files outside off from the programs that use them. A read-only disk doesn't stop a
 // run from connecting to a socket or writing to a named pipe on it. Under a read-only overlay, they are the run's own, and
 // no program listens there. An overlay can't lie over a folder that holds another mount or `temporary`, so such a folder
-// gets one for each folder in it.
-export const cutOff = (top: string, temporary: string, empty: string) => {
-  const kinds = mounts();
+// gets one for each folder in it. Those with a mount and the user's home are known also when the folder can't be listed, as
+// with a /home of mode 711, or lists nothing, as an automount can.
+export const cutOff = (
+  top: string,
+  temporary: string,
+  empty: string,
+  kinds: ReadonlyMap<string, string> = mounts(),
+  home = os.homedir(),
+) => {
   const apart = [...kinds.keys(), temporary];
-  const cut = (folder: string): ReadonlyArray<string> => {
-    if (
-      LEFT_ALONE.has(folder) ||
-      folder === temporary ||
-      HOLDS_FILES_ONLY.test(kinds.get(folder) ?? "") ||
-      !mayEnter(folder)
-    ) {
+  // `above` is the kind of file system that the folder above is on.
+  const cut = (folder: string, above: string): ReadonlyArray<string> => {
+    if (LEFT_ALONE.has(folder) || folder === temporary || !mayEnter(folder)) {
       return [];
     }
+    const kind = kinds.get(folder) ?? above;
     if (!apart.some((file) => isBelow(file, folder))) {
+      if (HOLDS_FILES_ONLY.test(kind)) return [];
       const over = ["--overlay-src", empty, "--overlay-src", folder];
       return [...over, "--ro-overlay", folder];
     }
-    return entriesOf(folder).flatMap((entry) => {
-      const file = path.join(folder, entry.name);
-      if (entry.isDirectory()) return cut(file);
-      return entry.isSocket() || entry.isFIFO()
+    const names = new Set([
+      ...namesIn(folder),
+      ...[...apart, home]
+        .filter((file) => isBelow(file, folder))
+        .map((file) => path.relative(folder, file).split("/")[0] ?? ""),
+    ]);
+    return [...names].flatMap((name) => {
+      const file = path.join(folder, name);
+      const status = statusOf(file);
+      if (status?.isDirectory()) return cut(file, kind);
+      return status?.isSocket() || status?.isFIFO()
         ? ["--ro-bind", "/dev/null", file]
         : [];
     });
   };
-  return cut(top);
+  return cut(top, "");
 };
