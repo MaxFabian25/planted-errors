@@ -61,7 +61,12 @@ const plant = (
   {
     args = [],
     env = {},
-  }: { args?: string[]; env?: Record<string, string> } = {},
+    options = [],
+  }: {
+    args?: string[];
+    env?: Record<string, string>;
+    options?: string[];
+  } = {},
 ) => {
   fs.writeFileSync(path.join(root, "plants.json"), JSON.stringify(plants));
   const done = Bun.spawnSync(
@@ -69,6 +74,7 @@ const plant = (
       process.execPath,
       "--no-env-file",
       path.join(REPO, "src/plant.ts"),
+      ...options,
       "price.blood",
       "price_tests.blood",
       "plants.json",
@@ -104,12 +110,12 @@ describe("a Blood test file", () => {
       { args: ["--", "--timeout", "2"] },
     );
     expect(lines).toEqual([
-      "CAUGHT rounds down: price.a page that is partly full counts failed",
-      "CAUGHT traps below zero: price.a page that is partly full counts failed",
-      "CAUGHT never halves: price.halves failed",
-      'CAUGHT nothing costs something: price.says "free" for nothing: 0 øre failed',
-      'CAUGHT runs out of stack: price.says "free" for nothing: 0 øre failed',
-      "5 of 5 plants caught",
+      "CAUGHT rounds down: price.a page that is partly full counts [assertion] failed",
+      "CAUGHT traps below zero: price.a page that is partly full counts [integer_overflow] failed, but not at an assertion",
+      "CAUGHT never halves: price.halves [timeout] failed, but not at an assertion",
+      'CAUGHT nothing costs something: price.says "free" for nothing: 0 øre [assertion] failed',
+      'CAUGHT runs out of stack: price.says "free" for nothing: 0 øre [crash] failed, but not at an assertion',
+      "5 of 5 plants caught, 3 of them not at an assertion",
     ]);
     expect(status).toBe(0);
     expect(fs.readFileSync(path.join(root, "price.blood"), "utf8")).toBe(PRICE);
@@ -187,7 +193,7 @@ test "a free page stays free" (seed: u64, mut t: std.Tape) {
         /^CRASHED nothing is free: no failed test was named, the run ended with: all \d+ case\(s\) were rejected$/,
       );
       expect(lines.slice(1)).toEqual([
-        "CAUGHT no page at all: price.a free page stays free failed",
+        "CAUGHT no page at all: price.a free page stays free [assertion] failed",
         "1 of 2 plants caught",
       ]);
       expect(status).toBe(1);
@@ -237,6 +243,7 @@ test "a free page stays free" (seed: u64, mut t: std.Tape) {
       if (found !== null) fs.symlinkSync(found, path.join(bin, program));
     }
     const { status, lines, error } = plant([ROUNDS_DOWN], {
+      options: ["--no-sandbox"],
       env: { PATH: bin },
     });
     expect([status, lines]).toEqual([2, []]);

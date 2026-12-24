@@ -34,10 +34,10 @@ Install `effect`, put `price.ts` and `price.test.ts` in `src` and `plants.json` 
 
 ```console
 $ bunx planted-errors src/price.ts src/price.test.ts plants.json .
-CAUGHT never tries again: tries again after a failed request failed
-CAUGHT never gives up: gives up on a slow request failed
+CAUGHT never tries again: tries again after a failed request [Error] failed, but not at an assertion
+CAUGHT never gives up: gives up on a slow request [timeout] failed, but not at an assertion
 MISSED leaves a slow request running
-2 of 3 plants caught
+2 of 3 plants caught, 2 of them not at an assertion
 ```
 
 Before the first mistake, the tool also prints an estimate of how long the run will take.
@@ -56,9 +56,51 @@ test("cancels a slow request", async () => {
 });
 ```
 
+## Let the tool choose the mistakes
+
+A score for mistakes that you chose yourself shows that your tests can fail. It doesn't show what they overlook. With `--diff`, the tool plants mistakes of its own in the lines that a diff changes:
+
+```console
+$ bunx planted-errors --diff main...HEAD
+MISSED src/price.ts:2: `n < 10` became `n <= 10`
+CAUGHT src/price.ts:9: `return known;` became `return undefined`: keeps a price [TypeError] failed, but not at an assertion
+NOT REACHED src/price.ts:14: `=> a ? 1 : 2` became `=> undefined`
+Score: 28 of 30 errors caught (93%), 1 of them not at an assertion
+  1 missed. The tests ran each of those and passed, so read its line: it is a gap in the tests, unless the code means the same with the error in it
+  1 not reached, because no test ran the line
+```
+
+- **What it plants.** It flips comparisons, `&&` and `||`, arithmetic and booleans, negates conditions, adds 1 to numbers, and drops returned values, thrown errors, fallbacks after `??`, loops, calls and assignments. It reads JavaScript and TypeScript, and names the changed files that it can't read.
+- **How many.** It plants at most 30, one for each changed line before a line gets a second one. `--limit=N` changes that. The text of the lines decides the order, so a second run plants the same mistakes. An estimate of the time comes first.
+- **Which tests.** For each changed file it uses up to three test files that import it, also through other files, or that hold its name in quotes. Those that the diff changes come first. `--test=FILE` names the test files instead. Do that when one of them compares a file's text or checksum with what it was, because such a test catches every mistake without running the code.
+- **What is listed.** Each mistake that no test caught, and each one that only another error than an assertion caught. That can be the sandbox refusing a write, so no test may check for the mistake.
+- **Mistakes that change nothing.** The tool skips one that compiles to the same code. It can't recognise every mistake that leaves the meaning as it was, so it tells you where to look: a test ran the line of each `MISSED` mistake, and no test ran the line of one that was `NOT REACHED`. Only a `MISSED` one can mean the same.
+
+`A...B` is a range as `git diff` takes it. With three dots, it holds what `B` changed since it left `A`. With two dots, it compares the two ends, so it also holds the lines that only `A` changed since then. The changed files have to be as they are in `B`. `--diff A` compares `A` with your files, also when you haven't committed them.
+
+The score never covers a deleted line, because there is no line left to plant a mistake in. The tool names each place in your code where the diff only deletes lines, so that you can plant a mistake of your own where a guard went. It also names the code files that Git takes for binary, because Git shows no lines of those.
+
+## The sandbox
+
+A mistake can turn a guard round, and then your tests may delete files or start programs that they never touch otherwise. Each run is therefore in a sandbox. It can write only to its copy, and it gets an empty `HOME` and temporary folder.
+
+| System  | Sandbox                                                                            | What a run can't do                                                                                                                        |
+| ------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Linux   | [`bwrap`](https://github.com/containers/bubblewrap), from the package `bubblewrap` | write elsewhere, use the network, or reach your other programs, such as Docker or an SSH agent                                             |
+| macOS   | `sandbox-exec`, which macOS contains                                               | write elsewhere, use the network, end your other programs, change your settings, or start a job of launchd's or an app outside the sandbox |
+| Windows | none                                                                               | The tool stops unless you pass `--no-sandbox`                                                                                              |
+
+- `--network` lets the runs use the network. On macOS, a test that opens a port needs it too, on localhost as well, because macOS can't give a run a network of its own.
+- `--no-sandbox` runs without one. The tool never does that by itself. It first tries whether the sandbox starts and refuses a write outside, and otherwise it stops and says why.
+- Your files stay readable for the tests in the sandbox.
+- On Linux, a test can use Unix sockets of its own only with `bwrap` 0.11 or later and without `--network`. Otherwise all Unix sockets are closed to it, because it could reach those of your other programs too. With an older `bwrap`, a run can still write to a named pipe that another program reads.
+- On macOS, a run can still lower the priority of your other programs and post notifications. It can't start `ps`, and with `--network`, `curl` fails on HTTPS with a certificate error, while `git` and Bun's `fetch` work.
+
+On Ubuntu 24.04 and later, `bwrap` can fail with `setting up uid map: Permission denied`. Those versions forbid programs to make sandboxes until you allow it with an AppArmor profile for `bwrap` or with `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`.
+
 ## Install
 
-You need [Bun](https://bun.sh) 1.4.5 or later. Test files for Vitest also need Vitest 4 or later in your project, or [Vite+](https://viteplus.dev), which contains it. The tool is tested with Vitest 5.1.2 and Vite+ 1.11.1. Python test files need `python3` on your `PATH`, or `python` on Windows. Blood test files need `blood` there, and the tool is tested with Blood 0.0.20.
+You need [Bun](https://bun.sh) 1.4.5 or later. Test files for Vitest also need Vitest 4 or later in your project, or [Vite+](https://viteplus.dev), which contains it. The tool is tested with Vitest 5.1.2 and Vite+ 1.11.1. Python test files need a `.venv` in your project, or `python3` on your `PATH`, or `python` on Windows. On Linux you also need `bwrap`, from the package `bubblewrap`. Blood test files need `blood` there, and the tool is tested with Blood 0.0.20.
 
 ```bash
 bun add --dev planted-errors
@@ -67,14 +109,15 @@ bun add --dev planted-errors
 ## Usage
 
 ```text
-planted-errors [--keep-git] [--lint-control=RULE] SOURCE TEST PLANTS_JSON [ROOT] [-- TEST_ARGUMENT...]
+planted-errors [OPTION...] SOURCE TEST PLANTS_JSON [ROOT] [-- TEST_ARGUMENT...]
+planted-errors [OPTION...] --diff A...B [--limit=N] [--test=FILE...] [ROOT] [-- TEST_ARGUMENT...]
 ```
 
-`ROOT` is the folder that the tool copies. It defaults to the folder that holds `SOURCE`. Set it to your project's folder, as the `.` in the example does, when the code or its test imports packages or files from outside the source's folder.
+`ROOT` is the folder that the tool copies. A relative `SOURCE` or `TEST` starts there. `ROOT` defaults to the folder that holds `SOURCE`, or with `--diff` to the repository. Set it to your project's folder, as the `.` in the example does, when the code or its test imports packages or files from outside the source's folder.
 
 The test runs in the copy of the folder you're in, so it finds the same `bunfig.toml`, `.env` and fixtures as your own test run. If that folder is outside `ROOT`, the test runs in the copy of `ROOT`.
 
-Each entry in `PLANTS_JSON` is `[label, old, new]`. The tool replaces `old` with `new` in `SOURCE`, and `old` must occur there exactly once. Add a path relative to `ROOT` as a fourth item to plant the mistake in another file.
+Each entry in `PLANTS_JSON` is `[label, old, new]`. The tool replaces `old` with `new` in `SOURCE`, and `old` must occur there exactly once. Add a path relative to `ROOT` as a fourth item to plant the mistake in another file. To name the test that has to catch the mistake, make the fourth item `{ "test": "its name" }`, with a `"file"` beside it if you need that too.
 
 Run `planted-errors` without arguments to print the full reference.
 
@@ -84,7 +127,7 @@ A file's name and the modules that it imports itself decide how it runs:
 
 | `TEST`                                                      | Command                                                                              | Failed tests are read from                                                                                    |
 | ----------------------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
-| `*.py`                                                      | `python3 -I -B -u TEST`, with `python` on Windows                                    | a reporter that the tool adds to unittest, or lines that read `FAIL  the name` when the file runs no unittest |
+| `*.py`                                                      | `python3 -I -B -u TEST`, with the Python of `--python` or of `ROOT/.venv`            | a reporter that the tool adds to unittest, or lines that read `FAIL  the name` when the file runs no unittest |
 | `*.blood`                                                   | `blood --json test TEST`                                                             | Blood's own report                                                                                            |
 | imports `vitest`, `vite-plus/test` or `@effect/vitest`      | `vp test run TEST` when `ROOT` holds Vite+, otherwise `vitest run TEST`, both on Bun | a Vitest reporter that the tool adds                                                                          |
 | any other `*.test.*`, `*_test.*`, `*.spec.*`, or `*_spec.*` | `bun test TEST`                                                                      | Bun's `(fail)` lines                                                                                          |
@@ -113,14 +156,15 @@ The copies hold your `.blood` folder, so Blood can reuse its compiled code and t
 
 ### Results
 
-| Result          | Meaning                                                                                                                              | Counts as caught |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ---------------- |
-| `CAUGHT`        | A test failed. The line names up to three of the tests that failed.                                                                  | yes              |
-| `MISSED`        | The run passed, so no test noticed the mistake.                                                                                      | no               |
-| `CRASHED`       | The run broke or ended early, for example because of an import, a `beforeAll` hook or `process.exit` under `bun test`.               | no               |
-| `TIMED OUT`     | The run took 20 times as long as the unchanged copy, and no test had failed. The limit is at least 2 minutes and at most 30 minutes. | no               |
-| `OUT OF MEMORY` | The run held four times as much memory as the unchanged copy, and no test had failed. The limit is at least 2 GB.                    | no               |
-| `NOT APPLIED`   | `old` doesn't occur exactly once, or `new` is the same text.                                                                         | no               |
+| Result                   | Meaning                                                                                                                                                                                                                                 | Counts as caught |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- |
+| `CAUGHT`                 | A test failed. The line names up to three of the tests that failed, each with the type of its error where the runner tells it. It ends with "but not at an assertion" when all of them stopped at another error, such as a `TypeError`. | yes              |
+| `CAUGHT BY ANOTHER TEST` | Tests failed, but not the one that the mistake names.                                                                                                                                                                                   | no               |
+| `MISSED`                 | The run passed, so no test noticed the mistake.                                                                                                                                                                                         | no               |
+| `CRASHED`                | The run broke or ended early, for example because of an import, a `beforeAll` hook or `process.exit` under `bun test`.                                                                                                                  | no               |
+| `TIMED OUT`              | The run took 20 times as long as the unchanged copy, and no test had failed. The limit is at least 2 minutes and at most 30 minutes.                                                                                                    | no               |
+| `OUT OF MEMORY`          | The run held four times as much memory as the unchanged copy, and no test had failed. The limit is at least 2 GB.                                                                                                                       | no               |
+| `NOT APPLIED`            | `old` doesn't occur exactly once, or `new` is the same text.                                                                                                                                                                            | no               |
 
 Check that the tests named after `CAUGHT` are the ones that cover the planted mistake.
 
@@ -130,7 +174,8 @@ The exit code is 0 when every mistake was caught and 1 when one wasn't. It is 2 
 
 ## Limits
 
-- You write each mistake yourself. To generate them across a whole codebase, use a mutation-testing tool such as [StrykerJS](https://stryker-mutator.io).
+- `--diff` plants mistakes only in changed lines. To generate them across a whole codebase, use a mutation-testing tool such as [StrykerJS](https://stryker-mutator.io).
+- A test that passes only outside the sandbox stops the tool, for example because it needs Git's `user.name` from your `HOME`. Set such things in the test itself, or pass `--no-sandbox`.
 - Vitest uses your configuration, except that the tool replaces its reporters. The copies hold your `node_modules` with Vitest's caches, so a run doesn't change the originals.
 - Vitest loads a file whose import names an export that is missing. A mistake that removes an export is then `CAUGHT` by the tests that use it, while `bun test` can't load the file and the mistake is `CRASHED`. Vitest also turns `process.exit` inside a test into a failed test, so that mistake is `CAUGHT` too.
 - The copies leave out `.git`, `__pycache__` and Python virtual environments. Use `--keep-git` when a test needs the repository's history.
@@ -139,13 +184,14 @@ The exit code is 0 when every mistake was caught and 1 when one wasn't. It is 2 
 - Blood runs one test for at most 30 seconds, so a mistake that makes it loop is `CAUGHT`. Blood writes its report when all tests have ended, so if many of them loop, the tool can stop the run first and the mistake is `TIMED OUT`. A shorter limit prevents that, as in `-- --timeout 2`.
 - A mistake that Blood refuses to compile is `CRASHED`, also when it is an ownership error that no test looks for. So is a mistake that leaves Blood without a verdict and fails no other test. Examples are a test whose `assume` turns every generated input away, and an endless loop in a test that takes a `std.Tape` or runs under `std.tasks.Tasks.Deterministic`, unless a shorter `--timeout` ends it first.
 - Blood counts a test as passed when the code ends the process with exit code 0 during it, so that mistake is `MISSED`.
-- A Python test runs with the `python3` on your `PATH`, so activate a virtual environment first if the test needs its packages. The test then uses the environment itself and not a copy, also when it installs a package.
+- A Python test uses your virtual environment itself and not a copy. In the sandbox, it can't install a package there.
 - If your project is installed in that environment in editable mode, a process that doesn't find the copy first imports the original code, and every mistake is `MISSED`. This happens to a test without the `sys.path` line above, and to a command of your project that a test starts. For such a command, set `PYTHONPATH` to the folder that holds your code, and the tool points it into the copy. An editable install by `scikit-build-core` wins over both. Install the project without `-e` there, which works only when it has no compiled part.
 - unittest counts a test as run when a decorator or `skipTest` skips it. A Python file whose tests are all skipped that way doesn't stop the tool, and every mistake is `MISSED`.
 - If a mistake changes the name of a generated unittest class, its tests are new ones, so their failures don't count as caught. The same happens when the names differ from run to run, as when `parameterized_class` gets a `set`.
-- The copies hold your other files, `.env` included. They're in your temporary folder, and the tool deletes them when it ends or you press Ctrl-C.
-- A test changes only its copy when it writes inside `ROOT` through a relative path or a variable such as `PWD`. A test that writes to an absolute path from your code, your tests or `.env` changes the original file, and so does one that uses a URL such as `file:///...`.
-- Every run shares what is outside `ROOT`, such as a database. If a test fails before it cleans up there, what it leaves can make the next result wrong. The last run of the unchanged copy notices this only when the leftovers make a test fail.
+- The copies hold your other files, `.env` included. They're in your temporary folder, and the tool deletes them when it ends or you press Ctrl-C. `kill -9` on the tool leaves them there, and on macOS it leaves the run going too, still in its sandbox.
+- A test gets nothing on standard input.
+- A test changes only its copy when it writes inside `ROOT` through a relative path or a variable such as `PWD`. A test that writes to an absolute path from your code, your tests or `.env`, or to a URL such as `file:///...`, means the original file. The sandbox refuses that, and `--no-sandbox` lets it happen.
+- With `--no-sandbox` or `--network`, every run shares what is outside `ROOT`, such as a database. If a test fails before it cleans up there, what it leaves can make the next result wrong. The last run of the unchanged copy notices this only when the leftovers make a test fail.
 - An absolute symlink, or one that leads out of `ROOT`, stops the run. In a workspace, use the workspace's folder as `ROOT`.
 - A planted mistake can make a test loop and allocate for ever. The tool checks the memory of each run five times a second, so a run can pass the limit for a moment. It doesn't count a process in a process group of its own, such as one started with `detached: true`.
 - A stopped run has no exit code, so the tool judges a `bun test` run by its printed lines alone. A passing test that prints a line such as `(fail) my text`, which the unchanged copy doesn't print, then looks like a failed test.

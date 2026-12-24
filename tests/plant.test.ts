@@ -16,6 +16,10 @@ import {
 const REPO = path.resolve(import.meta.dirname, "..");
 const SCRIPT = path.join(REPO, "src/plant.ts");
 const BUNDLE = path.join(REPO, "dist/planted-errors.js");
+// Windows has no sandbox that the tool knows. A test that follows what its runs leave outside their copies, such as a
+// process or a file, needs to be out of the sandbox too.
+const OUT = ["--no-sandbox"];
+const usual = process.platform === "win32" ? OUT : [];
 const unix = process.platform === "win32" ? test.skip : test;
 
 const SOURCE =
@@ -86,6 +90,7 @@ const plant = (
     script?: string;
     env?: Record<string, string>;
     cwd?: string;
+    flags?: ReadonlyArray<string>;
   } = {},
 ) => {
   const file = writePlants(plants);
@@ -94,6 +99,8 @@ const plant = (
       process.execPath,
       "--no-env-file",
       options.script ?? SCRIPT,
+      ...usual,
+      ...(options.flags ?? []),
       path.join(root, "code", options.source ?? "value.ts"),
       path.join(root, "code", options.test ?? "value.test.ts"),
       file,
@@ -143,6 +150,7 @@ const plantWith = async (
   const status = await Effect.runPromise(
     main(
       [
+        ...usual,
         ...(options.flags ?? []),
         path.join(root, "code", options.source ?? "value.ts"),
         path.join(root, "code", options.test ?? "value.test.ts"),
@@ -160,6 +168,7 @@ const toolOn = (plants: unknown) => [
   process.execPath,
   "--no-env-file",
   SCRIPT,
+  ...OUT,
   path.join(root, "code/value.ts"),
   path.join(root, "code/value.test.ts"),
   writePlants(plants),
@@ -226,7 +235,10 @@ describe("baseline coverage", () => {
     const result = plant([TRIPLED], [], forced);
     expect([result.status, result.lines]).toEqual([
       0,
-      ["CAUGHT triples: doubles failed", "1 of 1 plants caught"],
+      [
+        "CAUGHT triples: doubles [AssertionError] failed",
+        "1 of 1 plants caught",
+      ],
     ]);
   });
 
@@ -417,7 +429,7 @@ describe("scoring and copies", () => {
     expect([run.status, run.lines], run.error).toEqual([
       1,
       [
-        "CAUGHT triples: doubles failed",
+        "CAUGHT triples: doubles [AssertionError] failed",
         "MISSED relabels",
         "NOT APPLIED absent: the text to replace occurs 0 times",
         "NOT APPLIED twice: the text to replace occurs 2 times",
@@ -431,7 +443,10 @@ describe("scoring and copies", () => {
     const rooted = plant([TRIPLED], [root]);
     expect([rooted.status, rooted.lines]).toEqual([
       0,
-      ["CAUGHT triples: doubles failed", "1 of 1 plants caught"],
+      [
+        "CAUGHT triples: doubles [AssertionError] failed",
+        "1 of 1 plants caught",
+      ],
     ]);
   });
 
@@ -446,7 +461,10 @@ describe("scoring and copies", () => {
     const run = plant([TRIPLED]);
     expect([run.status, run.lines]).toEqual([
       0,
-      ["CAUGHT triples: doubles failed", "1 of 1 plants caught"],
+      [
+        "CAUGHT triples: doubles [AssertionError] failed",
+        "1 of 1 plants caught",
+      ],
     ]);
   });
 
@@ -475,7 +493,7 @@ describe("scoring and copies", () => {
         expect([run.status, run.lines.slice(1)], run.error).toEqual([
           1,
           [
-            `CAUGHT triples: ${grouped ? "orders > " : ""}doubles failed`,
+            `CAUGHT triples: ${grouped ? "orders > " : ""}doubles [AssertionError] failed`,
             "1 of 2 plants caught",
           ],
         ]);
@@ -511,7 +529,10 @@ describe("scoring and copies", () => {
     ]);
     expect([run.status, run.lines.slice(-2)], run.error).toEqual([
       1,
-      ["CAUGHT triples: doubles failed", "1 of 5 plants caught"],
+      [
+        "CAUGHT triples: doubles [AssertionError] failed",
+        "1 of 5 plants caught",
+      ],
     ]);
     for (const line of run.lines.slice(0, 4)) {
       expect(line).toMatch(/^CRASHED /u);
@@ -531,7 +552,7 @@ describe("scoring and copies", () => {
     expect([run.status, run.lines], run.error).toEqual([
       0,
       [
-        "CAUGHT triples: doubles, a, b and 3 more failed",
+        "CAUGHT triples: doubles [AssertionError], a [AssertionError], b [AssertionError] and 3 more failed",
         "1 of 1 plants caught",
       ],
     ]);
@@ -576,7 +597,10 @@ describe("scoring and copies", () => {
     const kept = plant([TRIPLED], [root, "--keep-git"]);
     expect([kept.status, kept.lines], kept.error).toEqual([
       0,
-      ["CAUGHT triples: doubles failed", "1 of 1 plants caught"],
+      [
+        "CAUGHT triples: doubles [AssertionError] failed",
+        "1 of 1 plants caught",
+      ],
     ]);
     const linked = path.join(base, "linked");
     fs.cpSync(path.join(root, "code"), path.join(linked, "code"), {
@@ -613,7 +637,7 @@ describe("the folder and variables a test gets", () => {
   };
   const caught = [
     0,
-    ["CAUGHT triples: doubles failed", "1 of 1 plants caught"],
+    ["CAUGHT triples: doubles [AssertionError] failed", "1 of 1 plants caught"],
   ];
 
   test("a test finds bunfig.toml, .env and fixtures in ROOT, from inside it or outside", () => {
@@ -857,7 +881,10 @@ describe("the folder and variables a test gets", () => {
         "n * 2;\n",
         `n * 2;\nrequire("node:fs").chmodSync(${JSON.stringify(tmp)}, 0o500);\n`,
       ];
-      const run = plant([locks], [], { env: { TMPDIR: tmp } });
+      const run = plant([locks], [], {
+        env: { TMPDIR: tmp },
+        flags: OUT,
+      });
       fs.chmodSync(tmp, 0o700);
       expect([run.status, run.lines], run.error).toEqual([
         1,
@@ -900,11 +927,11 @@ describe("what a failed test leaves behind", () => {
           '  while (answer === "") {\n    await Bun.sleep(20);\n    answer = await ask();\n  }\n' +
           '  expect(answer).toBe("6");\n  server?.kill();\n  await server?.exited;\n}, 20000);\n',
       );
-      const run = plant([TRIPLED, RELABELS], [root], { cwd: root });
+      const run = plant([TRIPLED, RELABELS], [root], { cwd: root, flags: OUT });
       expect([run.status, run.lines], run.error).toEqual([
         1,
         [
-          "CAUGHT triples: serves the double failed",
+          "CAUGHT triples: serves the double [AssertionError] failed",
           "MISSED relabels",
           "1 of 2 plants caught",
         ],
@@ -927,10 +954,13 @@ describe("what a failed test leaves behind", () => {
           '  fs.appendFileSync(rows, double(3) + ",");\n  expect(fs.readFileSync(rows, "utf8")).toBe("6,");\n  fs.rmSync(rows);',
       ),
     );
-    const run = plant([TRIPLED, RELABELS]);
+    const run = plant([TRIPLED, RELABELS], [], { flags: OUT });
     expect([run.status, run.lines], run.error).toEqual([
       2,
-      ["CAUGHT triples: doubles failed", "CAUGHT relabels: doubles failed"],
+      [
+        "CAUGHT triples: doubles [AssertionError] failed",
+        "CAUGHT relabels: doubles [AssertionError] failed",
+      ],
     ]);
     expect(run.error).toMatch(
       /^the unchanged copy passed before the first plant and fails after the last, .*\. The last run exited 1 and ended with:$/m,
@@ -952,10 +982,10 @@ describe("what a failed test leaves behind", () => {
             "  expect(double(3)).toBe(6);",
         ),
       );
-      const run = plant([TRIPLED, RELABELS]);
+      const run = plant([TRIPLED, RELABELS], [], { flags: OUT });
       expect([run.status, run.lines], run.error).toEqual([
         2,
-        ["CAUGHT triples: doubles failed", "MISSED relabels"],
+        ["CAUGHT triples: doubles [AssertionError] failed", "MISSED relabels"],
       ]);
       expect(run.error).toContain(
         `The last run exited ${String(status)} and ended with:`,
@@ -983,6 +1013,7 @@ describe("plant with scripts and Effect code", () => {
         process.execPath,
         "--no-env-file",
         SCRIPT,
+        ...usual,
         "src/price.ts",
         "src/price.test.ts",
         "plants.json",
@@ -993,10 +1024,10 @@ describe("plant with scripts and Effect code", () => {
     expect([done.exitCode, splitLines(done.stdout.toString())]).toEqual([
       1,
       [
-        "CAUGHT never tries again: tries again after a failed request failed",
-        "CAUGHT never gives up: gives up on a slow request failed",
+        "CAUGHT never tries again: tries again after a failed request [Error] failed, but not at an assertion",
+        "CAUGHT never gives up: gives up on a slow request [timeout] failed, but not at an assertion",
         "MISSED leaves a slow request running",
-        "2 of 3 plants caught",
+        "2 of 3 plants caught, 2 of them not at an assertion",
       ],
     ]);
   }, 180_000);
@@ -1094,7 +1125,7 @@ describe("plant with scripts and Effect code", () => {
     const run = await plantWith([TRIPLED], {}, { flags: ["one", "too many"] });
     expect(run.status).toBe(2);
     expect(run.lines).toContain(
-      "Usage: bun other.mjs [--keep-git] [--lint-control=RULE] SOURCE TEST PLANTS_JSON [ROOT] [-- TEST_ARGUMENT...]",
+      "Usage: bun other.mjs [OPTION...] SOURCE TEST PLANTS_JSON [ROOT] [-- TEST_ARGUMENT...]",
     );
   });
 
@@ -1160,7 +1191,10 @@ describe("plant with scripts and Effect code", () => {
     });
     expect([busy.status, busy.lines.slice(2)]).toEqual([
       0,
-      ["CAUGHT triples: doubles failed", "1 of 1 plants caught"],
+      [
+        "CAUGHT triples: doubles [AssertionError] failed",
+        "1 of 1 plants caught",
+      ],
     ]);
     expect(busy.lines[0]).toMatch(
       /^The 1-minute load is 23\.5 on 22 CPUs, .*\. Ask the other program\.$/,
@@ -1177,7 +1211,10 @@ describe("plant with scripts and Effect code", () => {
       const quiet = await plantWith([TRIPLED], machine);
       expect([quiet.status, quiet.lines.slice(1)]).toEqual([
         0,
-        ["CAUGHT triples: doubles failed", "1 of 1 plants caught"],
+        [
+          "CAUGHT triples: doubles [AssertionError] failed",
+          "1 of 1 plants caught",
+        ],
       ]);
       expect(quiet.lines[0]).toMatch(/^The unchanged copy took /);
     }
@@ -1187,7 +1224,11 @@ describe("plant with scripts and Effect code", () => {
     const started = path.join(base, "started");
     const hangs = ["hangs", "n * 2;\n", `n * 2;\n${hang(started)}`];
     const began = performance.now();
-    const run = await plantWith([hangs, TRIPLED], { limitSeconds: 3 });
+    const run = await plantWith(
+      [hangs, TRIPLED],
+      { limitSeconds: 3 },
+      { flags: OUT },
+    );
     expect(performance.now() - began).toBeLessThan(20_000);
     for (const pid of await startedPids(started)) {
       expect(await ended(pid)).toBe(true);
@@ -1196,7 +1237,7 @@ describe("plant with scripts and Effect code", () => {
       1,
       [
         "TIMED OUT hangs: the run took more than 3 s and no test had failed, so it doesn't count as caught",
-        "CAUGHT triples: doubles failed",
+        "CAUGHT triples: doubles [AssertionError] failed",
         "1 of 2 plants caught",
       ],
     ]);
@@ -1236,7 +1277,7 @@ test("answers", () => new Promise<void>((done) => { if (double(3) === 6) done();
     expect([run.status, run.lines.slice(1)]).toEqual([
       0,
       [
-        "CAUGHT triples: doubles failed, and the run was stopped because it took more than 3 s",
+        "CAUGHT triples: doubles [AssertionError] failed, and the run was stopped because it took more than 3 s",
         "1 of 1 plants caught",
       ],
     ]);
@@ -1309,7 +1350,7 @@ test("answers", () => new Promise<void>((done) => { if (double(3) === 6) done();
     );
     expect(run.lines.slice(1)).toEqual([
       "MISSED slows",
-      "CAUGHT triples: doubles failed",
+      "CAUGHT triples: doubles [AssertionError] failed",
       "1 of 2 plants caught",
     ]);
   });
@@ -1336,7 +1377,7 @@ test("answers", () => new Promise<void>((done) => { if (double(3) === 6) done();
           1,
           [
             "OUT OF MEMORY fills: the run held more than 1.0 GB of memory and no test had failed, so it doesn't count as caught",
-            "CAUGHT triples: doubles failed",
+            "CAUGHT triples: doubles [AssertionError] failed",
             "1 of 2 plants caught",
           ],
         ]);
@@ -1350,7 +1391,7 @@ test("answers", () => new Promise<void>((done) => { if (double(3) === 6) done();
       groupMemory: Option.some(() => readings.shift() ?? 0),
     });
     expect(run.lines.slice(1)).toEqual([
-      "CAUGHT triples: doubles failed",
+      "CAUGHT triples: doubles [AssertionError] failed",
       "1 of 1 plants caught",
     ]);
   });
@@ -1363,7 +1404,7 @@ test("answers", () => new Promise<void>((done) => { if (double(3) === 6) done();
         expect.stringMatching(
           /^The tool can't read a run's memory on this system, so only the limit of \d+ s stops a planted endless loop\.$/,
         ),
-        "CAUGHT triples: doubles failed",
+        "CAUGHT triples: doubles [AssertionError] failed",
         "1 of 1 plants caught",
       ],
     ]);
@@ -1437,7 +1478,10 @@ describe("a Python test file", () => {
   const silent = "test_value.py printed nothing for the unchanged copy.";
   const caught = [
     0,
-    ["CAUGHT triples: test_double failed", "1 of 1 plants caught"],
+    [
+      "CAUGHT triples: test_double [AssertionError] failed",
+      "1 of 1 plants caught",
+    ],
   ];
   const writeTest = (text: string) => {
     fs.writeFileSync(path.join(root, "code/test_value.py"), text);
@@ -1465,14 +1509,14 @@ describe("a Python test file", () => {
       expect([run.status, run.lines], run.error).toEqual([
         1,
         [
-          "CAUGHT triples: test_double failed",
-          "CAUGHT raises: test_double failed",
+          "CAUGHT triples: test_double [AssertionError] failed",
+          "CAUGHT raises: test_double [ValueError] failed, but not at an assertion",
           "MISSED relabels",
           expect.stringMatching(
             /^CRASHED breaks the syntax: no failed test was named, the run ended with: SyntaxError: /,
           ),
           "NOT APPLIED absent: the text to replace occurs 0 times",
-          "2 of 5 plants caught",
+          "2 of 5 plants caught, 1 of them not at an assertion",
         ],
       ]);
       expect(fs.readFileSync(path.join(root, "code/value.py"), "utf8")).toBe(
@@ -1571,7 +1615,7 @@ describe("a Python test file", () => {
     expect([run.status, run.lines], run.error).toEqual([
       1,
       [
-        "CAUGHT triples: test_double failed",
+        "CAUGHT triples: test_double [AssertionError] failed",
         "MISSED relabels",
         "1 of 2 plants caught",
       ],
@@ -1769,7 +1813,7 @@ describe("a Python test file", () => {
       ],
       [
         `import io\n${UNITTEST_CLASS}tests = unittest.defaultTestLoader.loadTestsFromTestCase(Value)\npassed = unittest.TextTestRunner(stream=io.StringIO()).run(tests).wasSuccessful()\n${fails}`,
-        "test_double",
+        "test_double [AssertionError]",
       ],
     ] as const) {
       writeTest(FIND_SOURCE + text);
@@ -1816,7 +1860,7 @@ describe("a Python test file", () => {
       expect([loop.status, loop.lines.slice(-2)]).toEqual([
         0,
         [
-          "CAUGHT triples: test_double failed, and the run was stopped because it took more than 3 s",
+          "CAUGHT triples: test_double [AssertionError] failed, and the run was stopped because it took more than 3 s",
           "1 of 1 plants caught",
         ],
       ]);
@@ -1845,7 +1889,10 @@ describe("a Python test file", () => {
       const run = plant([TRIPLED], [], check);
       expect([run.status, run.lines], run.error).toEqual([
         0,
-        ["CAUGHT triples: doubles failed", "1 of 1 plants caught"],
+        [
+          "CAUGHT triples: doubles [AssertionError] failed",
+          "1 of 1 plants caught",
+        ],
       ]);
     }
     // A hook that fails is no failed test here either.
@@ -1900,7 +1947,7 @@ describe("a Python test file", () => {
     expect([run.status, run.lines], run.error).toEqual([
       1,
       [
-        "CAUGHT triples: test_double failed",
+        "CAUGHT triples: test_double [AssertionError] failed",
         expect.stringMatching(
           /^CRASHED breaks the syntax: no failed test was named, /,
         ),
@@ -1955,7 +2002,13 @@ describe("a Python test file", () => {
       ).replace("double(3), 6", "double(3), 9"),
     );
     const run = plant([PY_TRIPLED], [], py);
-    expect([run.status, run.lines], run.error).toEqual(caught);
+    expect([run.status, run.lines], run.error).toEqual([
+      0,
+      [
+        "CAUGHT triples: test_double [unexpected success] failed",
+        "1 of 1 plants caught",
+      ],
+    ]);
   });
 
   python(
@@ -2086,7 +2139,10 @@ describe("a Python test file", () => {
       );
       expect([run.status, run.lines], run.error).toEqual([
         0,
-        ["CAUGHT plant: test_double failed", "1 of 1 plants caught"],
+        [
+          "CAUGHT plant: test_double [AssertionError] failed",
+          "1 of 1 plants caught",
+        ],
       ]);
     });
 
@@ -2106,7 +2162,10 @@ describe("a Python test file", () => {
         );
         expect([run.status, run.lines], run.error).toEqual([
           0,
-          ["CAUGHT plant: test_double failed", "1 of 1 plants caught"],
+          [
+            "CAUGHT plant: test_double [ValueError] failed, but not at an assertion",
+            "1 of 1 plants caught, 1 of them not at an assertion",
+          ],
         ]);
       },
     );
@@ -2151,9 +2210,9 @@ describe("a Python test file", () => {
       expect([run.status, run.lines], run.error).toEqual([
         0,
         [
-          "CAUGHT renames the function: test_new_project failed",
-          "CAUGHT adds wrongly: test_new_project failed",
-          "CAUGHT wants a failing project: test_new_project failed",
+          "CAUGHT renames the function: test_new_project [AssertionError] failed",
+          "CAUGHT adds wrongly: test_new_project [AssertionError] failed",
+          "CAUGHT wants a failing project: test_new_project [AssertionError] failed",
           "3 of 3 plants caught",
         ],
       ]);
@@ -2179,7 +2238,7 @@ describe("a Python test file", () => {
       expect([run.status, run.lines], run.error).toEqual([
         1,
         [
-          "CAUGHT triples: test_double failed",
+          "CAUGHT triples: test_double [AssertionError] failed",
           "MISSED relabels",
           "1 of 2 plants caught",
         ],
@@ -2274,7 +2333,7 @@ describe("a Python test file", () => {
         expect([run.status, run.lines], run.error).toEqual([
           1,
           [
-            "CAUGHT triples: test_double failed",
+            "CAUGHT triples: test_double [AssertionError] failed",
             "MISSED relabels",
             "1 of 2 plants caught",
           ],
@@ -2306,7 +2365,10 @@ describe("a Python test file", () => {
           const run = plant([PY_TRIPLED], [], py);
           expect([run.status, run.lines], run.error).toEqual([
             0,
-            [`CAUGHT triples: ${name} failed`, "1 of 1 plants caught"],
+            [
+              `CAUGHT triples: ${name} [KeyError] failed, but not at an assertion`,
+              "1 of 1 plants caught, 1 of them not at an assertion",
+            ],
           ]);
         }
       },
@@ -2333,7 +2395,7 @@ describe("a Python test file", () => {
       expect([run.status, run.lines], run.error).toEqual([
         1,
         [
-          "CAUGHT triples: test_double failed",
+          "CAUGHT triples: test_double [AssertionError] failed",
           expect.stringMatching(
             /^CRASHED breaks a later step: no failed test was named, /,
           ),
@@ -2377,7 +2439,7 @@ describe("a Python test file", () => {
           expect([run.status, run.lines], run.error).toEqual([
             1,
             [
-              "CAUGHT triples: test_double failed",
+              "CAUGHT triples: test_double [AssertionError] failed",
               expect.stringMatching(
                 /^CRASHED plant: no failed test was named, /,
               ),
@@ -2400,7 +2462,10 @@ describe("a Python test file", () => {
         const run = plant([PY_TRIPLED], [], py);
         expect([run.status, run.lines], run.error).toEqual([
           0,
-          ["CAUGHT triples: test_9 failed", "1 of 1 plants caught"],
+          [
+            "CAUGHT triples: test_9 [AssertionError] failed",
+            "1 of 1 plants caught",
+          ],
         ]);
       },
     );
@@ -2419,7 +2484,10 @@ describe("a Python test file", () => {
         const run = plant([PY_TRIPLED], [], py);
         expect([run.status, run.lines], run.error).toEqual([
           0,
-          [`CAUGHT triples: ${name} failed`, "1 of 1 plants caught"],
+          [
+            `CAUGHT triples: ${name} [AssertionError] failed`,
+            "1 of 1 plants caught",
+          ],
         ]);
       }
     });
@@ -2475,7 +2543,7 @@ describe("a Python test file", () => {
       expect([run.status, run.lines], run.error).toEqual([
         0,
         [
-          "CAUGHT triples: test_double, test_label failed",
+          "CAUGHT triples: test_double [AssertionError], test_label [AssertionError] failed",
           "1 of 1 plants caught",
         ],
       ]);
@@ -2491,7 +2559,10 @@ describe("a Python test file", () => {
       const renamed = plant([["renames", "def label(", "def tag("]], [], py);
       expect([renamed.status, renamed.lines], renamed.error).toEqual([
         0,
-        ["CAUGHT renames: test_double failed", "1 of 1 plants caught"],
+        [
+          "CAUGHT renames: test_double [AttributeError] failed, but not at an assertion",
+          "1 of 1 plants caught, 1 of them not at an assertion",
+        ],
       ]);
     });
   });
@@ -2540,7 +2611,7 @@ describe("a test file for Vitest", () => {
   const testFrom = (module: string) => TEST.replace("bun:test", module);
   const caught = [
     0,
-    ["CAUGHT triples: doubles failed", "1 of 1 plants caught"],
+    ["CAUGHT triples: doubles [AssertionError] failed", "1 of 1 plants caught"],
   ];
 
   for (const [module, packages, manager] of [
@@ -2581,7 +2652,7 @@ describe("a test file for Vitest", () => {
       expect([run.status, run.lines], run.error).toEqual([
         1,
         [
-          "CAUGHT triples: numbers > doubles a number failed",
+          "CAUGHT triples: numbers > doubles a number [AssertionError] failed",
           "MISSED relabels",
           "1 of 2 plants caught",
         ],
@@ -2693,6 +2764,7 @@ describe("a test file for Vitest", () => {
         "--reporter=junit",
         `--outputFile=${written}`,
       ],
+      { flags: OUT },
     );
     expect([run.status, run.lines], run.error).toEqual(caught);
     expect(fs.readFileSync(written, "utf8")).toContain("<testsuites");
@@ -2739,11 +2811,15 @@ describe("a test file for Vitest", () => {
         "code/value.test.ts",
         `${testFrom("vitest")}test("answers", async () => {\n  if (double(3) === 6) return;\n  ${hang(started)}}, 120_000);\n`,
       );
-      const run = await plantWith([TRIPLED], { limitSeconds: 10 }, { root });
+      const run = await plantWith(
+        [TRIPLED],
+        { limitSeconds: 10 },
+        { root, flags: OUT },
+      );
       expect([run.status, run.lines.slice(1)]).toEqual([
         0,
         [
-          "CAUGHT triples: doubles failed, and the run was stopped because it took more than 10 s",
+          "CAUGHT triples: doubles [AssertionError] failed, and the run was stopped because it took more than 10 s",
           "1 of 1 plants caught",
         ],
       ]);
@@ -2771,7 +2847,10 @@ describe("a test file for Vitest", () => {
       );
       expect([run.status, run.lines], run.error).toEqual([
         0,
-        ["CAUGHT prints: lints failed", "1 of 1 plants caught"],
+        [
+          "CAUGHT prints: lints [AssertionError] failed",
+          "1 of 1 plants caught",
+        ],
       ]);
     }
   });
@@ -2799,8 +2878,8 @@ describe("multi-file isolation and copy-on-write snapshots", () => {
     expect([run.status, run.lines], run.error).toEqual([
       0,
       [
-        "CAUGHT triples: doubles failed",
-        "CAUGHT quadruples: triples failed",
+        "CAUGHT triples: doubles [AssertionError] failed",
+        "CAUGHT quadruples: triples [AssertionError] failed",
         "2 of 2 plants caught",
       ],
     ]);
@@ -2859,7 +2938,10 @@ describe("multi-file isolation and copy-on-write snapshots", () => {
       );
       expect([okRun.status, okRun.lines], okRun.error).toEqual([
         0,
-        ["CAUGHT via-link: doubles failed", "1 of 1 plants caught"],
+        [
+          "CAUGHT via-link: doubles [AssertionError] failed",
+          "1 of 1 plants caught",
+        ],
       ]);
       expect(fs.readFileSync(path.join(root, "code/value.ts"), "utf8")).toBe(
         SOURCE,
@@ -2898,8 +2980,8 @@ describe("multi-file isolation and copy-on-write snapshots", () => {
     expect([run.status, run.lines], run.error).toEqual([
       0,
       [
-        "CAUGHT triples: dep starts clean and write is isolated failed",
-        "CAUGHT quadruples: dep starts clean and write is isolated failed",
+        "CAUGHT triples: dep starts clean and write is isolated [AssertionError] failed",
+        "CAUGHT quadruples: dep starts clean and write is isolated [AssertionError] failed",
         "2 of 2 plants caught",
       ],
     ]);
