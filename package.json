@@ -49,18 +49,19 @@
     "lint": "effect-tsgo oxlint --type-aware",
     "format": "bun fmt",
     "format:check": "bun fmt --check",
+    "ratchet": "effect-config ratchet",
     "check": "effect-tsgo oxlint --type-aware --type-check",
     "test": "bun test --timeout=180000 tests",
     "ci:sandbox": "sudo apt-get install -qq -y bubblewrap && sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0",
-    "verify": "bun run build && bun run check && bun run test"
+    "verify": "bun run build && bun run check && bun run ratchet && bun run test"
   },
   "devDependencies": {
     "@babel/parser": "8.1.9",
     "@babel/types": "8.1.8",
-    "@effect/vitest": "4.2.1",
+    "@effect/vitest": "4.2.2",
     "@types/bun": "1.5.0",
-    "effect": "4.2.1",
-    "effect-config": "github:MaxFabian25/effect-config#780536a40544131dabc8b9bac48bc36f295e71a8",
+    "effect": "4.2.2",
+    "effect-config": "github:MaxFabian25/effect-config#e0dca31eb44467ae6f8caaaf3961374c6d322614",
     "vite-plus": "1.11.1"
   },
   "overrides": {
