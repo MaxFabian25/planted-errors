@@ -100,7 +100,7 @@ On Ubuntu 24.04 and later, `bwrap` can fail with `setting up uid map: Permission
 
 ## Install
 
-You need [Bun](https://bun.sh) 1.4.5 or later. Test files for Vitest also need Vitest 4 or later in your project, or [Vite+](https://viteplus.dev), which contains it. The tool is tested with Vitest 5.1.2 and Vite+ 1.11.1. Python test files need a `.venv` in your project, or `python3` on your `PATH`, or `python` on Windows. On Linux you also need `bwrap`, from the package `bubblewrap`. Blood test files need `blood` there, and the tool is tested with Blood 0.0.20.
+You need [Bun](https://bun.sh) 1.4.5 or later. Test files for Vitest also need Vitest 4 or later in your project, or [Vite+](https://viteplus.dev), which contains it. The tool is tested with Vitest 5.1.2 and Vite+ 1.11.1. Python test files need a `.venv` in your project, or `python3` on your `PATH`, or `python` on Windows. On Linux you also need `bwrap`, from the package `bubblewrap`. Blood test files need `blood` there, and the tool is tested with Blood 0.0.22.
 
 ```bash
 bun add --dev planted-errors
