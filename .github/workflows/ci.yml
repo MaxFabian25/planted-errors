@@ -70,8 +70,8 @@ jobs:
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
         working-directory: ${{ runner.temp }}
         env:
-          VERSION: 0.0.20
-          SHA256: 84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7
+          VERSION: 0.0.22
+          SHA256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
       - run: blood --version
       - run: bun run ci:sandbox
       - run: bun test --timeout=180000 tests/blood.test.ts

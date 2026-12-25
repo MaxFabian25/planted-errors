@@ -214,7 +214,7 @@ test "a free page stays free" (seed: u64, mut t: std.Tape) {
       };
       expect(
         reason("price_tests.blood", PRICE_TESTS.replace("== 2 }", "== 2")),
-      ).toContain("[load] rejected syntax_error");
+      ).toContain("[load] rejected unclosed_delimiter");
       expect(
         reason("price_tests.blood", PRICE_TESTS.replace("is_free", "is_fre")),
       ).toContain("is_fre is not bound");
