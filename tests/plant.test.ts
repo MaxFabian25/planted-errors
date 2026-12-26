@@ -5,13 +5,7 @@ import * as path from "node:path";
 import { Effect, Layer, Option, Schema } from "effect";
 import { groupMemory } from "../src/memory.ts";
 import { recordingStdio, splitLines } from "../src/stdio.ts";
-import {
-  cloneSnapshot,
-  estimate,
-  fixed1,
-  Machine,
-  main,
-} from "../src/plant.ts";
+import { cloneSnapshot, estimate, Machine, main } from "../src/plant.ts";
 
 const REPO = path.resolve(import.meta.dirname, "..");
 const SCRIPT = path.join(REPO, "src/plant.ts");
@@ -137,7 +131,7 @@ const plantWith = async (
     Machine,
     Machine.of({
       loadAverage: () => Option.some(0.5),
-      cpuCount: () => Option.some(4),
+      cpuCount: () => 4,
       // Windows has no reader, and a test of its own covers what the tool says then.
       groupMemory: Option.orElseSome(groupMemory(), () => () => 0),
       limitSeconds: 1800,
@@ -395,12 +389,6 @@ describe("plant figures", () => {
       "The unchanged copy took 3.0 s, so 0 plants should take about 0.0 s (1 more will not apply). " +
         "It used 1.0 CPU seconds, so they should use about 0.0.",
     );
-  });
-
-  test("one decimal rounds an exact tie to the even digit", () => {
-    expect(
-      [0.25, 0.75, 1.25, 0.35, 0.15, 2.05, 23.5, 0.04].map(fixed1),
-    ).toEqual(["0.2", "0.8", "1.2", "0.3", "0.1", "2.0", "23.5", "0.0"]);
   });
 });
 
@@ -1153,7 +1141,7 @@ describe("plant with scripts and Effect code", () => {
   test("a load above the CPU count warns once at start and the run goes on", async () => {
     const busy = await plantWith([TRIPLED], {
       loadAverage: () => Option.some(23.5),
-      cpuCount: () => Option.some(22),
+      cpuCount: () => 22,
     });
     expect([busy.status, busy.lines.slice(2)]).toEqual([
       0,
@@ -1167,12 +1155,8 @@ describe("plant with scripts and Effect code", () => {
     );
     expect(busy.lines[1]).toMatch(/^The unchanged copy took /);
     for (const machine of [
-      { loadAverage: () => Option.some(22), cpuCount: () => Option.some(22) },
+      { loadAverage: () => Option.some(22), cpuCount: () => 22 },
       { loadAverage: () => Option.none<number>() },
-      {
-        loadAverage: () => Option.some(99),
-        cpuCount: () => Option.none<number>(),
-      },
     ]) {
       const quiet = await plantWith([TRIPLED], machine);
       expect([quiet.status, quiet.lines.slice(1)]).toEqual([
@@ -2036,7 +2020,13 @@ describe("a Python test file", () => {
         `${PY_TEST.replace("unittest.main()", "unittest.main(exit=False)")}import value\nif not hasattr(value, "label"):\n    ${BANNER}\n    sys.exit(1)\n`,
       );
       const run = plant([["plant", "def label(", "def tag("]], [], py);
-      expect([run.status, run.lines], run.error).toEqual(crashed);
+      expect([run.status, run.lines], run.error).toEqual([
+        1,
+        [
+          `CRASHED plant: no failed test was named, the run ended with: ${"-".repeat(80)}`,
+          "0 of 1 plants caught",
+        ],
+      ]);
     });
 
     python("when a test fails as expected and a later step fails", () => {
@@ -2842,8 +2832,8 @@ describe("multi-file isolation and copy-on-write snapshots", () => {
       '  expect(fs.readFileSync(statePath, "utf8")).toBe("clean\\n");\n' +
       '  fs.writeFileSync(statePath, "mutated\\n");\n' +
       "  expect(double(3)).toBe(6);\n" +
-      "  expect(triple(3)).toBe(9);\n" +
-      "});\n";
+      "});\n" +
+      'test("triples", () => expect(triple(3)).toBe(9));\n';
     fs.writeFileSync(path.join(root, "code/value.test.ts"), depMutatingTest);
 
     const run = plant(
@@ -2854,7 +2844,7 @@ describe("multi-file isolation and copy-on-write snapshots", () => {
       0,
       [
         "CAUGHT triples: dep starts clean and write is isolated [AssertionError] failed",
-        "CAUGHT quadruples: dep starts clean and write is isolated [AssertionError] failed",
+        "CAUGHT quadruples: triples [AssertionError] failed",
         "2 of 2 plants caught",
       ],
     ]);

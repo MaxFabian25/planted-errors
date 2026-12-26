@@ -1,9 +1,10 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { isUnder } from "./files.ts";
 
 const isBelow = (file: string, folder: string) =>
-  file !== folder && file.startsWith(folder === "/" ? folder : `${folder}/`);
+  file !== folder && isUnder(file, folder);
 
 // Where this machine has something mounted, with the kind of its file system. The last mount on a folder counts.
 const mounts = () =>

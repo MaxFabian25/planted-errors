@@ -223,9 +223,6 @@ interface Runner {
 
 const unique = (names: ReadonlyArray<string>) => [...new Set(names)];
 
-const matches = (text: string, pattern: RegExp) =>
-  unique([...text.matchAll(pattern)].map((match) => match[1] ?? ""));
-
 // One failure for each test. A test can fail more than once, as with subtests, and an assertion says the most.
 const distinct = (failures: ReadonlyArray<Failure>) => {
   const byName = new Map<string, Failure>();
@@ -290,7 +287,7 @@ const bunFailures = (output: string) => {
 const printedFailures = (output: string) =>
   distinct([
     ...(BUN_COUNTED.test(output) ? bunFailures(output) : []),
-    ...matches(output, FAILED_CHECK).map((name) => ({
+    ...[...output.matchAll(FAILED_CHECK)].map(([, name = ""]) => ({
       name,
       error: "",
       asserted: undefined,
@@ -799,7 +796,7 @@ const ending = (run: RunResult, runner: Runner) => {
 };
 const FRESH = "{fresh}"; // in a TEST argument, the path of a folder that does not exist yet
 const TAIL = 40; // lines of a failed unchanged run that stderr shows
-const NAMED = 3; // failed tests a CAUGHT line names
+const NAMED = 3; // names that a line shows, such as failed tests
 const KEEP_GIT = "--keep-git"; // before `--`, keeps .git in each copy
 const NETWORK = "--network";
 const LINT_CONTROL = "--lint-control";
@@ -824,7 +821,7 @@ export class Machine extends Context.Service<
   Machine,
   {
     readonly loadAverage: () => Option.Option<number>;
-    readonly cpuCount: () => Option.Option<number>;
+    readonly cpuCount: () => number;
     readonly groupMemory: Option.Option<GroupMemory>;
     // The most any run may take, and the least that a plant's run is allowed.
     readonly limitSeconds: number;
@@ -840,10 +837,7 @@ export class Machine extends Context.Service<
         process.platform === "win32"
           ? Option.none()
           : Option.fromNullishOr(os.loadavg()[0]),
-      cpuCount: () => {
-        const count = os.availableParallelism();
-        return count > 0 ? Option.some(count) : Option.none();
-      },
+      cpuCount: () => os.availableParallelism(),
       groupMemory: groupMemory(),
       limitSeconds: 1800,
       floorSeconds: 120,
@@ -853,15 +847,7 @@ export class Machine extends Context.Service<
   );
 }
 
-// The nearest one-decimal number, with an exact tie going to the even digit.
-export const fixed1 = (x: number) => {
-  const quarters = x * 4; // exact, so an odd whole number of quarters is an exact tie at one decimal
-  if (Number.isInteger(quarters) && Math.abs(quarters % 2) === 1) {
-    const down = Math.floor(x * 10);
-    return ((down % 2 === 0 ? down : down + 1) / 10).toFixed(1);
-  }
-  return x.toFixed(1);
-};
+const fixed1 = (x: number) => x.toFixed(1);
 
 const round1 = (x: number) => Number(fixed1(x));
 
@@ -890,18 +876,16 @@ export const estimate = (
   );
 };
 
-// A warning when the 1-minute load is above the number of CPUs, or none, also when either cannot be read.
-export const overload = (
+// A warning when the 1-minute load is above the number of CPUs, or none, also when the load cannot be read.
+const overload = (
   load: Option.Option<number>,
-  cpus: Option.Option<number>,
+  cpus: number,
   whenBusy: string,
 ) =>
-  Option.flatMap(Option.all([load, cpus]), ([value, count]) =>
-    value <= count
-      ? Option.none()
-      : Option.some(
-          `The 1-minute load is ${fixed1(value)} on ${String(count)} CPUs, so each plant runs slowly and slows the other work here. ${whenBusy}`,
-        ),
+  Option.map(
+    Option.filter(load, (value) => value > cpus),
+    (value) =>
+      `The 1-minute load is ${fixed1(value)} on ${String(cpus)} CPUs, so each plant runs slowly and slows the other work here. ${whenBusy}`,
   );
 
 const count = (text: string, part: string) =>
@@ -921,6 +905,10 @@ const isCalled = (name: string, wanted: string) =>
   name.endsWith(` > ${wanted}`) ||
   name.endsWith(`.${wanted}`);
 
+const some = (names: ReadonlyArray<string>) =>
+  names.slice(0, NAMED).join(", ") +
+  (names.length > NAMED ? ` and ${String(names.length - NAMED)} more` : "");
+
 // The line for a run with failed tests, and whether it counts as caught. A plant that names the test it is aimed at
 // counts only when that test failed.
 const caught = (
@@ -936,12 +924,10 @@ const caught = (
     ...aimed,
     ...failures.filter((failure) => !aimed.includes(failure)),
   ];
-  const names = first
-    .slice(0, NAMED)
-    .map(({ name, error }) => (error === "" ? name : `${name} [${error}]`));
-  const more =
-    first.length > NAMED ? ` and ${String(first.length - NAMED)} more` : "";
-  const failed = `${label}: ${names.join(", ")}${more} failed`;
+  const names = first.map(({ name, error }) =>
+    error === "" ? name : `${name} [${error}]`,
+  );
+  const failed = `${label}: ${some(names)} failed`;
   if (aimed.length === 0) {
     return {
       counts: false,
@@ -1032,28 +1018,15 @@ const isAbsoluteAny = (file: string) =>
 
 const validateLink = (linkPath: string, realRoot: string) => {
   const linkTarget = fs.readlinkSync(linkPath);
-  if (isAbsoluteAny(linkTarget)) {
-    throw new Error(`escaping symlink ${linkPath} -> ${linkTarget}`);
-  }
   const logicalTarget = path.resolve(path.dirname(linkPath), linkTarget);
-  if (!isUnder(logicalTarget, realRoot)) {
+  if (
+    isAbsoluteAny(linkTarget) ||
+    !isUnder(logicalTarget, realRoot) ||
+    (fs.existsSync(linkPath) && !isUnder(fs.realpathSync(linkPath), realRoot))
+  ) {
     throw new Error(`escaping symlink ${linkPath} -> ${linkTarget}`);
-  }
-  if (fs.existsSync(linkPath)) {
-    const realTarget = fs.realpathSync(linkPath);
-    if (!isUnder(realTarget, realRoot)) {
-      throw new Error(`escaping symlink ${linkPath} -> ${linkTarget}`);
-    }
   }
   return linkTarget;
-};
-
-const copyFileCow = (from: string, to: string) => {
-  try {
-    fs.copyFileSync(from, to, fs.constants.COPYFILE_FICLONE);
-  } catch {
-    fs.copyFileSync(from, to);
-  }
 };
 
 // Copies a folder with its symlinks, leaving out every entry with a name in leftOut and every virtual environment,
@@ -1080,7 +1053,8 @@ const copyTree = (
     } else if (entry.isDirectory()) {
       copyTree(source, target, leftOut, realRoot);
     } else if (entry.isFile()) {
-      copyFileCow(source, target);
+      // This makes a full copy where the file system can't clone.
+      fs.copyFileSync(source, target, fs.constants.COPYFILE_FICLONE);
     } else {
       throw new Error(
         `\`${source}\` is a ${entry.isFIFO() ? "named pipe" : "special file"}`,
@@ -1931,10 +1905,6 @@ const plantListed = Effect.fnUntraced(function* (
 
 const notAsserted = (unasserted: number) =>
   unasserted === 0 ? "" : `, ${String(unasserted)} of them not at an assertion`;
-
-const some = (names: ReadonlyArray<string>) =>
-  names.slice(0, NAMED).join(", ") +
-  (names.length > NAMED ? ` and ${String(names.length - NAMED)} more` : "");
 
 const files = (count: number) =>
   `${String(count)} file${count === 1 ? "" : "s"}`;
