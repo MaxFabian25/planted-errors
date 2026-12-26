@@ -201,4 +201,4 @@ The exit code is 0 when every mistake was caught and 1 when one wasn't. It is 2 
 
 ## Licence
 
-[MIT](LICENSE). The built file contains code from Effect, whose licence is in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+[MIT](LICENSE). The built file contains code from Effect and `@babel/parser`, whose licences are in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

@@ -1143,13 +1143,13 @@ const writePlantedFile = (
   if (!isUnder(targetReal, copyReal) || targetReal === copyReal) {
     throw new Error(`planted file resolves outside copy: ${relPath}`);
   }
-  if (changes === undefined) {
-    fs.writeFileSync(targetReal, text);
-    return;
+  let changed = targetReal;
+  if (changes !== undefined) {
+    changed = path.join(changes, path.relative(copyReal, targetReal));
+    fs.mkdirSync(path.dirname(changed), { recursive: true });
+    fs.copyFileSync(targetReal, changed); // keeps the file's mode
   }
-  const changed = path.join(changes, path.relative(copyReal, targetReal));
-  fs.mkdirSync(path.dirname(changed), { recursive: true });
-  fs.copyFileSync(targetReal, changed); // keeps the file's mode
+  fs.chmodSync(changed, (stat.mode & 0o777) | 0o200); // the original can be read-only
   fs.writeFileSync(changed, text);
 };
 
@@ -1980,7 +1980,8 @@ const plantDiff = Effect.fnUntraced(function* (
   }
   for (const [file, { lines, lost }] of changed) {
     const full = path.join(root, file);
-    if (!isFile(full)) continue;
+    // Git's line for a symlink is the path that it leads to, and no code.
+    if (!isFile(full) || resolved(full) !== full) continue;
     // What isn't text holds no code either, so its broken characters don't matter.
     const source = fs.readFileSync(full, "utf8");
     let reason = reasonToSkip(file, source);

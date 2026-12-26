@@ -103,6 +103,7 @@ export const readDiff = (root: string, range: string) => {
   const files = changedLines(
     diff(
       "--unified=0",
+      "--inter-hunk-context=0",
       "--diff-filter=d",
       "--src-prefix=a/",
       "--dst-prefix=b/",
@@ -147,23 +148,12 @@ export const reasonToSkip = (file: string, source: string) =>
         ? "generated"
         : undefined;
 
-const ENDINGS = ["", ".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs"];
-const INDEXES = ENDINGS.slice(1).map((ending) => `/index${ending}`);
-
-// The file under ROOT that an import leads to, if any.
+// The file that an import leads to, as a path from ROOT, or none for one outside ROOT or in an installed package.
 const imported = (root: string, from: string, name: string) => {
-  if (name.startsWith(".")) {
-    const file = path.resolve(path.dirname(from), name);
-    // TypeScript lets an import name the .js file that a .ts file becomes.
-    const typed = file.replace(/\.([cm]?)js(x?)$/, ".$1ts$2");
-    return [
-      ...[...ENDINGS, ...INDEXES].map((ending) => file + ending),
-      typed,
-    ].find(isFile);
-  }
   try {
-    const file = fs.realpathSync(Bun.resolveSync(name, path.dirname(from)));
-    return isUnder(file, root) && !slashes(file).includes("/node_modules/")
+    const found = fs.realpathSync(Bun.resolveSync(name, path.dirname(from)));
+    const file = slashes(path.relative(root, found));
+    return isUnder(found, root) && !file.split("/").includes("node_modules")
       ? file
       : undefined;
   } catch {
@@ -207,8 +197,7 @@ export const testFinder = (root: string, changed: ReadonlySet<string>) => {
     const code = fs.readFileSync(full, "utf8");
     if (TEST.test(file)) tests.set(file, code);
     for (const target of importsOf(root, full, code)) {
-      const key = slashes(path.relative(root, target));
-      importers.set(key, (importers.get(key) ?? new Set()).add(file));
+      importers.set(target, (importers.get(target) ?? new Set()).add(file));
     }
   }
   return (source: string) => {

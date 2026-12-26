@@ -14,16 +14,18 @@ const SCRIPT = path.resolve(import.meta.dirname, "../src/plant.ts");
 // Windows has no sandbox that the tool knows.
 const UNPROTECTED = process.platform === "win32" ? ["--no-sandbox"] : [];
 
+let base = "";
 let root = "";
 
 beforeEach(() => {
-  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "plant-diff-")));
+  base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "plant-diff-")));
+  root = base;
   git("init", "-q");
   git("config", "core.autocrlf", "false");
 });
 
 afterEach(() => {
-  fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(base, { recursive: true, force: true });
 });
 
 const git = (...args: ReadonlyArray<string>) => {
@@ -105,6 +107,13 @@ describe("the changed lines of a diff", () => {
       'b "x"\\\t\x01ø.ts': [1, 2, 3],
       "c.ts": [1],
     });
+  });
+
+  test("a Git setting that joins the parts of a diff changes nothing", () => {
+    commit({ "a.ts": "1\n2\n3\n4\n5\n", "b.ts": "1\n" });
+    commit({ "a.ts": "one\n2\n3\nfour\n5\n", "b.ts": "1\n2\n" });
+    git("config", "diff.interHunkContext", "5");
+    expect(lines("HEAD~1..HEAD")).toEqual({ "a.ts": [1, 4], "b.ts": [2] });
   });
 
   test("three dots leave out the lines that only the older side changed", () => {
@@ -189,6 +198,18 @@ describe("the tests of a file", () => {
       "test/far.test.ts",
     );
     expect(testsOf("src/none.ts")).toEqual({ tests: [], others: 0 });
+  });
+
+  test("an import may leave out the ending or name the one of the compiled file, also in a ROOT inside node_modules", () => {
+    root = path.join(root, "node_modules/app");
+    write({
+      "view.tsx": "export {};\n",
+      "old.cjs": "",
+      "view.test.ts": 'import "./view.js";\n',
+      "old.test.ts": 'import "./old";\n',
+    });
+    expect(testsOf("view.tsx").tests).toEqual(["view.test.ts"]);
+    expect(testsOf("old.cjs").tests).toEqual(["old.test.ts"]);
   });
 });
 
@@ -453,8 +474,12 @@ describe("a run on a diff", () => {
     );
   });
 
-  test("a diff that changes no code has no score and passes", () => {
+  test("a diff that changes no code, or only adds a symlink to some, has no score and passes", () => {
     commit({ "README.md": "The total\n" });
+    if (process.platform !== "win32") {
+      fs.symlinkSync("total.ts", path.join(root, "src/link.ts"));
+    }
+    commit({ "README.md": "The new total\n" });
     const run = plant("--diff", "HEAD~1..HEAD");
     expect([run.status, run.lines], run.error).toEqual([
       0,
