@@ -24,14 +24,17 @@ afterEach(() => {
 });
 
 // Runs the tool on code/value.ts from a folder outside ROOT, so that only ROOT can lead to the files.
+// Without a source, the file stays as it is.
 const plant = (
-  source: string,
+  source: string | null,
   tests: string,
   plants: unknown,
   { options = [], ending = "ts" }: { options?: string[]; ending?: string } = {},
 ) => {
   const test_ = ending === "py" ? "code/test_value.py" : "code/value.test.ts";
-  fs.writeFileSync(path.join(root, `code/value.${ending}`), source);
+  if (source !== null) {
+    fs.writeFileSync(path.join(root, `code/value.${ending}`), source);
+  }
   fs.writeFileSync(path.join(root, test_), tests);
   fs.writeFileSync(path.join(base, "plants.json"), JSON.stringify(plants));
   const done = Bun.spawnSync(
@@ -126,6 +129,25 @@ describe("the line of a caught plant", () => {
 });
 
 describe("where the tool finds its files and programs", () => {
+  unix("a read-only SOURCE can hold a plant and stays read-only", () => {
+    fs.writeFileSync(path.join(root, "code/value.ts"), SOURCE, { mode: 0o444 });
+    const tests = `${TESTS}import * as fs from "node:fs";
+test("is read-only", () => { expect(fs.statSync(import.meta.dir + "/value.ts").mode & 0o777).toBe(0o444); });
+`;
+    for (const options of [[], ["--no-sandbox"]]) {
+      const run = plant(null, tests, [["two", "size: 2", "size: 3"]], {
+        options,
+      });
+      expect([run.status, run.lines], run.error).toEqual([
+        0,
+        [
+          "CAUGHT two: measures [AssertionError] failed",
+          "1 of 1 plants caught",
+        ],
+      ]);
+    }
+  });
+
   test("a relative SOURCE starts in ROOT, also when the current folder holds one too", () => {
     fs.mkdirSync(path.join(base, "code"));
     fs.writeFileSync(path.join(base, "code/value.ts"), "not this one");
