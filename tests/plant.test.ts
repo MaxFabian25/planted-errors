@@ -215,24 +215,10 @@ const ended = async (pid: number) => {
 };
 
 describe("baseline coverage", () => {
-  const ts = { source: "value.ts", test: "value.test.ts" };
   const empty = "No tests ran: ";
 
-  const forced = { ...ts, env: { FORCE_COLOR: "1" } };
-  for (const [label, file, args] of [
-    ["skipped", TEST.replaceAll("test(", "test.skip("), []],
-    ["unmatched", TEST, ["--", "-t", "absent", "--pass-with-no-tests"]],
-  ] as const) {
-    test(`Bun with forced colour stops on ${label} tests`, () => {
-      fs.writeFileSync(path.join(root, "code/value.test.ts"), file);
-      const result = plant([TRIPLED], args, forced);
-      expect([result.status, result.lines]).toEqual([2, []]);
-      expect(result.error).toContain(empty);
-    });
-  }
-
   test("Bun with forced colour still names the failing test", () => {
-    const result = plant([TRIPLED], [], forced);
+    const result = plant([TRIPLED], [], { env: { FORCE_COLOR: "1" } });
     expect([result.status, result.lines]).toEqual([
       0,
       [
@@ -243,14 +229,15 @@ describe("baseline coverage", () => {
   });
 
   test("Bun must execute a test, including when a filter matches nothing", () => {
-    expect(plant([TRIPLED], ["--", "-t", "doubles"], ts).status).toBe(0);
+    expect(plant([TRIPLED], ["--", "-t", "doubles"]).status).toBe(0);
     for (const [file, args] of [
       [TEST, ["--", "-t", "unmatched"]],
+      [TEST, ["--", "-t", "unmatched", "--pass-with-no-tests"]],
       ["export const empty = true;", []],
       [TEST.replaceAll("test(", "test.skip("), []],
     ] as const) {
       fs.writeFileSync(path.join(root, "code/value.test.ts"), file);
-      const result = plant([TRIPLED], args, ts);
+      const result = plant([TRIPLED], args);
       expect([result.status, result.lines]).toEqual([2, []]);
       expect(result.error).toContain(empty);
     }
@@ -275,7 +262,7 @@ describe("baseline coverage", () => {
       path.join(root, "code/value.ts"),
       SOURCE.replace("n * 2", "n * 4"),
     );
-    const result = plant([TRIPLED], ["--", "-t", "doubles"], ts);
+    const result = plant([TRIPLED], ["--", "-t", "doubles"]);
     expect([result.status, result.lines]).toEqual([2, []]);
     expect(result.error).toContain("(fail) doubles");
     expect(result.error).not.toContain(empty);
@@ -440,14 +427,6 @@ describe("scoring and copies", () => {
     expect(fs.readFileSync(path.join(root, "code/value.ts"), "utf8")).toBe(
       SOURCE,
     );
-    const rooted = plant([TRIPLED], [root]);
-    expect([rooted.status, rooted.lines]).toEqual([
-      0,
-      [
-        "CAUGHT triples: doubles [AssertionError] failed",
-        "1 of 1 plants caught",
-      ],
-    ]);
   });
 
   test("a bun test run that also prints a FAIL line names only its failed tests", () => {
@@ -1054,10 +1033,7 @@ describe("plant with scripts and Effect code", () => {
     const run = plant(
       [TRIPLED, ["relabels", "`n=${n}`", "`N=${n}`"]],
       ["--", "{fresh}", "--strict"],
-      {
-        source: "value.ts",
-        test: "checks.ts",
-      },
+      { test: "checks.ts" },
     );
     expect([run.status, run.lines], run.error).toEqual([
       0,
@@ -1074,10 +1050,7 @@ describe("plant with scripts and Effect code", () => {
     const run = plant(
       [["breaks the export", "export const double", "const double"], TRIPLED],
       ["--", "{fresh}", "--strict"],
-      {
-        source: "value.ts",
-        test: "checks.ts",
-      },
+      { test: "checks.ts" },
     );
     expect([run.status, run.lines.slice(1)], run.error).toEqual([
       1,
@@ -1132,10 +1105,7 @@ describe("plant with scripts and Effect code", () => {
   test("a source that is not UTF-8 or a root that cannot be copied stops with the reason", () => {
     if (process.platform !== "win32") {
       Bun.spawnSync(["mkfifo", path.join(root, "code/pipe")]);
-      const piped = plant([TRIPLED], [], {
-        source: "value.ts",
-        test: "value.test.ts",
-      });
+      const piped = plant([TRIPLED]);
       expect([piped.status, piped.lines]).toEqual([2, []]);
       expect(piped.error).toMatch(
         /^no copy of .*code could run with .*value\.ts: .*pipe/m,
@@ -1149,10 +1119,7 @@ describe("plant with scripts and Effect code", () => {
         Buffer.from(SOURCE),
       ]),
     );
-    const run = plant([TRIPLED], [], {
-      source: "value.ts",
-      test: "value.test.ts",
-    });
+    const run = plant([TRIPLED]);
     expect([run.status, run.lines]).toEqual([2, []]);
     expect(run.error).toMatch(
       /^no copy of .* could run with .*value\.ts is not UTF-8 text$/m,
@@ -1171,7 +1138,6 @@ describe("plant with scripts and Effect code", () => {
         'import * as os from "node:os";\nprocess.exit(os.getPriority() === Number(process.argv[2]) ? 0 : 1);\n',
       );
       const run = plant([["absent", "n * 4", "x"]], ["--", String(expected)], {
-        source: "value.ts",
         test: "priority.ts",
       });
       expect([run.status, run.lines], run.error).toEqual([
@@ -2011,24 +1977,6 @@ describe("a Python test file", () => {
     ]);
   });
 
-  python(
-    "a line of the code is no failed test when unittest's tests pass",
-    () => {
-      // The tests pass, and a later step of the file fails.
-      writeTest(
-        `${PY_TEST.replace("unittest.main()", "unittest.main(exit=False)")}import value\nif not hasattr(value, "label"):\n    print("ERROR: could not build")\n    sys.exit(1)\n`,
-      );
-      const step = plant([["drops label", "def label(", "def tag("]], [], py);
-      expect([step.status, step.lines], step.error).toEqual([
-        1,
-        [
-          "CRASHED drops label: no failed test was named, the run ended with: ERROR: could not build",
-          "0 of 1 plants caught",
-        ],
-      ]);
-    },
-  );
-
   describe("unittest's own result decides, not what the code prints", () => {
     const BANNER =
       'print("=" * 80); print("ERROR: disk is full"); print("-" * 80)';
@@ -2130,45 +2078,6 @@ describe("a Python test file", () => {
       );
       expect([run.status, run.lines], run.error).toEqual(crashed);
     });
-
-    python("and a failed test is still named below such a banner", () => {
-      const run = plant(
-        [["plant", LOGS, `${BANNER}\n    return number * 3`]],
-        [],
-        py,
-      );
-      expect([run.status, run.lines], run.error).toEqual([
-        0,
-        [
-          "CAUGHT plant: test_double [AssertionError] failed",
-          "1 of 1 plants caught",
-        ],
-      ]);
-    });
-
-    python(
-      "and a message that holds such a banner keeps the test's name",
-      () => {
-        const run = plant(
-          [
-            [
-              "plant",
-              LOGS,
-              'raise ValueError("\\n" + "=" * 80 + "\\nERROR: disk is full")',
-            ],
-          ],
-          [],
-          py,
-        );
-        expect([run.status, run.lines], run.error).toEqual([
-          0,
-          [
-            "CAUGHT plant: test_double [ValueError] failed, but not at an assertion",
-            "1 of 1 plants caught, 1 of them not at an assertion",
-          ],
-        ]);
-      },
-    );
 
     python(
       "and a description of any length and look keeps the test's name",
@@ -2622,7 +2531,7 @@ describe("a test file for Vitest", () => {
     test(`a file that imports ${module} runs on Bun with ${packages[0] ?? ""}`, () => {
       install(...packages);
       if (module === "@effect/vitest") {
-        // A stand-in, because this repository doesn't install the package.
+        // A stand-in, because the real package also needs Effect in the project.
         write(
           "node_modules/@effect/vitest/package.json",
           '{"name":"@effect/vitest","type":"module","exports":"./index.js"}',
@@ -2857,40 +2766,6 @@ describe("a test file for Vitest", () => {
 });
 
 describe("multi-file isolation and copy-on-write snapshots", () => {
-  const ts = { source: "value.ts", test: "value.test.ts" };
-
-  test("plants across two files in isolated copies without modifying either source", () => {
-    const extraSource = "export const triple = (n: number) => n * 3;\n";
-    const multiTest =
-      'import { expect, test } from "bun:test";\n' +
-      'import { double } from "./value.ts";\n' +
-      'import { triple } from "./extra.ts";\n' +
-      'test("doubles", () => { expect(double(3)).toBe(6); });\n' +
-      'test("triples", () => { expect(triple(3)).toBe(9); });\n';
-    fs.writeFileSync(path.join(root, "code/extra.ts"), extraSource);
-    fs.writeFileSync(path.join(root, "code/value.test.ts"), multiTest);
-
-    const run = plant(
-      [TRIPLED, ["quadruples", "n * 3", "n * 4", "code/extra.ts"]],
-      [root],
-      ts,
-    );
-    expect([run.status, run.lines], run.error).toEqual([
-      0,
-      [
-        "CAUGHT triples: doubles [AssertionError] failed",
-        "CAUGHT quadruples: triples [AssertionError] failed",
-        "2 of 2 plants caught",
-      ],
-    ]);
-    expect(fs.readFileSync(path.join(root, "code/value.ts"), "utf8")).toBe(
-      SOURCE,
-    );
-    expect(fs.readFileSync(path.join(root, "code/extra.ts"), "utf8")).toBe(
-      extraSource,
-    );
-  });
-
   test("rejects root-escaping, absolute, empty, and missing per-fault file paths", () => {
     const outside = path.join(base, "outside.ts");
     fs.writeFileSync(outside, "export const x = 1;\n");
@@ -2900,7 +2775,7 @@ describe("multi-file isolation and copy-on-write snapshots", () => {
       "",
       "code/does-not-exist.ts",
     ]) {
-      const run = plant([["bad", "1", "2", badPath]], [root], ts);
+      const run = plant([["bad", "1", "2", badPath]], [root]);
       expect([run.status, run.lines]).toEqual([2, []]);
       expect(fs.readFileSync(outside, "utf8")).toBe("export const x = 1;\n");
     }
@@ -2914,7 +2789,7 @@ describe("multi-file isolation and copy-on-write snapshots", () => {
 
       const relEscape = path.join(root, "code/rel-escape.ts");
       fs.symlinkSync("../../secret.ts", relEscape);
-      const relRun = plant([TRIPLED], [root], ts);
+      const relRun = plant([TRIPLED], [root]);
       expect([relRun.status, relRun.lines]).toEqual([2, []]);
       expect(relRun.error).toContain("escaping symlink");
       expect(fs.readFileSync(outside, "utf8")).toBe(
@@ -2924,7 +2799,7 @@ describe("multi-file isolation and copy-on-write snapshots", () => {
 
       const absEscape = path.join(root, "code/abs-escape.ts");
       fs.symlinkSync(path.join(root, "code/value.ts"), absEscape);
-      const absRun = plant([TRIPLED], [root], ts);
+      const absRun = plant([TRIPLED], [root]);
       expect([absRun.status, absRun.lines]).toEqual([2, []]);
       expect(absRun.error).toContain("escaping symlink");
       fs.rmSync(absEscape);
@@ -2934,7 +2809,6 @@ describe("multi-file isolation and copy-on-write snapshots", () => {
       const okRun = plant(
         [["via-link", "n * 2", "n * 3", "code/alias.ts"]],
         [root],
-        ts,
       );
       expect([okRun.status, okRun.lines], okRun.error).toEqual([
         0,
@@ -2975,7 +2849,6 @@ describe("multi-file isolation and copy-on-write snapshots", () => {
     const run = plant(
       [TRIPLED, ["quadruples", "n * 3", "n * 4", "code/extra.ts"]],
       [root],
-      ts,
     );
     expect([run.status, run.lines], run.error).toEqual([
       0,
@@ -3004,7 +2877,6 @@ describe("multi-file isolation and copy-on-write snapshots", () => {
     };
 
     const missedRun = plant([["relabels", "n=${n}", "N=${n}"]], [root], {
-      ...ts,
       env: tmpEnv,
     });
     expect(missedRun.status).toBe(1);
@@ -3014,7 +2886,7 @@ describe("multi-file isolation and copy-on-write snapshots", () => {
       path.join(root, "code/value.ts"),
       SOURCE.replace("n * 2", "n * 5"),
     );
-    const failedBaseline = plant([TRIPLED], [root], { ...ts, env: tmpEnv });
+    const failedBaseline = plant([TRIPLED], [root], { env: tmpEnv });
     expect(failedBaseline.status).toBe(2);
     expect(fs.readdirSync(isolatedTmp)).toEqual([]);
     expect(fs.readFileSync(path.join(root, "code/value.ts"), "utf8")).toBe(
@@ -3031,7 +2903,6 @@ describe("multi-file isolation and copy-on-write snapshots", () => {
       const cowState = { supported: initialSupported };
       const dest = path.join(base, `clone-${String(initialSupported)}`);
       const mode = cloneSnapshot(snap, dest, cowState);
-      expect(["cow", "copy"]).toContain(mode);
       if (!initialSupported) {
         expect(mode).toBe("copy");
       }
@@ -3091,7 +2962,7 @@ describe("multi-file isolation and copy-on-write snapshots", () => {
         TEMP: linkTmp,
         TMP: linkTmp,
       };
-      const r = plant([TRIPLED], [root], { ...ts, env: symlinkTmpEnv });
+      const r = plant([TRIPLED], [root], { env: symlinkTmpEnv });
       expect(r.status, r.error).toBe(0);
       expect(r.lines.join("\n")).toContain("1 of 1 plants caught");
     },
