@@ -5,13 +5,7 @@ import * as path from "node:path";
 import { Effect, Layer, Option, Schema } from "effect";
 import { groupMemory } from "../src/memory.ts";
 import { recordingStdio, splitLines } from "../src/stdio.ts";
-import {
-  cloneSnapshot,
-  estimate,
-  fixed1,
-  Machine,
-  main,
-} from "../src/plant.ts";
+import { cloneSnapshot, estimate, Machine, main } from "../src/plant.ts";
 
 const REPO = path.resolve(import.meta.dirname, "..");
 const SCRIPT = path.join(REPO, "src/plant.ts");
@@ -137,7 +131,7 @@ const plantWith = async (
     Machine,
     Machine.of({
       loadAverage: () => Option.some(0.5),
-      cpuCount: () => Option.some(4),
+      cpuCount: () => 4,
       // Windows has no reader, and a test of its own covers what the tool says then.
       groupMemory: Option.orElseSome(groupMemory(), () => () => 0),
       limitSeconds: 1800,
@@ -395,12 +389,6 @@ describe("plant figures", () => {
       "The unchanged copy took 3.0 s, so 0 plants should take about 0.0 s (1 more will not apply). " +
         "It used 1.0 CPU seconds, so they should use about 0.0.",
     );
-  });
-
-  test("one decimal rounds an exact tie to the even digit", () => {
-    expect(
-      [0.25, 0.75, 1.25, 0.35, 0.15, 2.05, 23.5, 0.04].map(fixed1),
-    ).toEqual(["0.2", "0.8", "1.2", "0.3", "0.1", "2.0", "23.5", "0.0"]);
   });
 });
 
@@ -1153,7 +1141,7 @@ describe("plant with scripts and Effect code", () => {
   test("a load above the CPU count warns once at start and the run goes on", async () => {
     const busy = await plantWith([TRIPLED], {
       loadAverage: () => Option.some(23.5),
-      cpuCount: () => Option.some(22),
+      cpuCount: () => 22,
     });
     expect([busy.status, busy.lines.slice(2)]).toEqual([
       0,
@@ -1167,12 +1155,8 @@ describe("plant with scripts and Effect code", () => {
     );
     expect(busy.lines[1]).toMatch(/^The unchanged copy took /);
     for (const machine of [
-      { loadAverage: () => Option.some(22), cpuCount: () => Option.some(22) },
+      { loadAverage: () => Option.some(22), cpuCount: () => 22 },
       { loadAverage: () => Option.none<number>() },
-      {
-        loadAverage: () => Option.some(99),
-        cpuCount: () => Option.none<number>(),
-      },
     ]) {
       const quiet = await plantWith([TRIPLED], machine);
       expect([quiet.status, quiet.lines.slice(1)]).toEqual([
