@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { isFile, isUnder, slashes } from "./files.ts";
+import { isFile, isUnder, resolved, slashes } from "./files.ts";
 import { isScript, loaderOf } from "./generate.ts";
 
 const git = (root: string, ...args: ReadonlyArray<string>) => {
@@ -200,10 +200,13 @@ export const testFinder = (root: string, changed: ReadonlySet<string>) => {
       importers.set(target, (importers.get(target) ?? new Set()).add(file));
     }
   }
+  // An import leads to the name on the disk. On a disk that ignores case, Git can hold another spelling of it.
+  const onDisk = (file: string) =>
+    slashes(path.relative(root, resolved(path.join(root, file))));
   return (source: string) => {
     const distance = new Map([[source, 0]]);
     for (const [file, steps] of distance) {
-      for (const importer of importers.get(file) ?? []) {
+      for (const importer of importers.get(onDisk(file)) ?? []) {
         if (!distance.has(importer)) distance.set(importer, steps + 1);
       }
     }

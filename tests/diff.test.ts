@@ -489,6 +489,27 @@ describe("a run on a diff", () => {
     ]);
   });
 
+  const ignoresCase = fs.existsSync(os.tmpdir().toUpperCase());
+  test.skipIf(!ignoresCase)(
+    "a file is planted and finds its test when the disk spells its name in another case than Git",
+    () => {
+      commit({
+        "src/total.ts": TOTAL,
+        "src/total.test.ts":
+          'import { expect, test } from "bun:test";\nimport { total } from "./total";\n' +
+          'test("adds a fee", () => { expect([total(5), total(20)]).toEqual([7, 20]); });\n',
+      });
+      fs.renameSync(
+        path.join(root, "src/total.ts"),
+        path.join(root, "src/Total.ts"),
+      );
+      const run = plant("--diff", "HEAD~1..HEAD");
+      expect(run.lines, run.error).toContain(
+        "Score: 5 of 7 errors caught (71%)",
+      );
+    },
+  );
+
   test("a test that fails without an error stops the run, and so does a wrong range", () => {
     commit({
       "src/total.ts": TOTAL,

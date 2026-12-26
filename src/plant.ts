@@ -1123,13 +1123,9 @@ export const cloneSnapshot = (
   return "copy";
 };
 
-// Writes the planted text over a file of the copy, or for an overlay into the folder that holds the copy's changes.
-const writePlantedFile = (
-  copy: string,
-  relPath: string,
-  text: string,
-  changes?: string,
-) => {
+// The file that takes the planted text: one of the copy, or for an overlay a new one in the folder that holds the copy's
+// changes.
+const fileToPlant = (copy: string, relPath: string, changes?: string) => {
   const copyReal = fs.realpathSync(copy);
   const target = path.resolve(copyReal, relPath);
   if (!isUnder(target, copyReal) || target === copyReal) {
@@ -1143,14 +1139,11 @@ const writePlantedFile = (
   if (!isUnder(targetReal, copyReal) || targetReal === copyReal) {
     throw new Error(`planted file resolves outside copy: ${relPath}`);
   }
-  let changed = targetReal;
-  if (changes !== undefined) {
-    changed = path.join(changes, path.relative(copyReal, targetReal));
-    fs.mkdirSync(path.dirname(changed), { recursive: true });
-    fs.copyFileSync(targetReal, changed); // keeps the file's mode
-  }
-  fs.chmodSync(changed, (stat.mode & 0o777) | 0o200); // the original can be read-only
-  fs.writeFileSync(changed, text);
+  if (changes === undefined) return targetReal;
+  const changed = path.join(changes, path.relative(copyReal, targetReal));
+  fs.mkdirSync(path.dirname(changed), { recursive: true });
+  fs.copyFileSync(targetReal, changed); // keeps the file's mode
+  return changed;
 };
 
 // Whether a file is in a Python virtual environment in ROOT. The copies hold none.
@@ -1278,16 +1271,14 @@ const run = (
         }
         if (Option.isSome(mutation)) {
           const { relPath, text } = mutation.value;
-          if (sandbox.overlay) {
-            writePlantedFile(
-              snapshot,
-              relPath,
-              text(reached),
-              beside("changes"),
-            );
-          } else {
-            writePlantedFile(copy, relPath, text(reached));
-          }
+          const file = sandbox.overlay
+            ? fileToPlant(snapshot, relPath, beside("changes"))
+            : fileToPlant(copy, relPath);
+          const mode = fs.statSync(file).mode & 0o777;
+          const readOnly = (mode & 0o200) === 0;
+          if (readOnly) fs.chmodSync(file, mode | 0o200);
+          fs.writeFileSync(file, text(reached));
+          if (readOnly) fs.chmodSync(file, mode);
         }
         const command = sandbox.command(place, [
           ...runner.command({
@@ -1980,8 +1971,9 @@ const plantDiff = Effect.fnUntraced(function* (
   }
   for (const [file, { lines, lost }] of changed) {
     const full = path.join(root, file);
+    if (!isFile(full)) continue;
     // Git's line for a symlink is the path that it leads to, and no code.
-    if (!isFile(full) || resolved(full) !== full) continue;
+    if (yield* attempt(() => fs.lstatSync(full).isSymbolicLink())) continue;
     // What isn't text holds no code either, so its broken characters don't matter.
     const source = fs.readFileSync(full, "utf8");
     let reason = reasonToSkip(file, source);

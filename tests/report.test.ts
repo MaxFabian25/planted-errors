@@ -129,10 +129,13 @@ describe("the line of a caught plant", () => {
 });
 
 describe("where the tool finds its files and programs", () => {
-  unix("a read-only SOURCE can hold a plant", () => {
+  unix("a read-only SOURCE can hold a plant and stays read-only", () => {
     fs.writeFileSync(path.join(root, "code/value.ts"), SOURCE, { mode: 0o444 });
+    const tests = `${TESTS}import * as fs from "node:fs";
+test("is read-only", () => { expect(fs.statSync(import.meta.dir + "/value.ts").mode & 0o777).toBe(0o444); });
+`;
     for (const options of [[], ["--no-sandbox"]]) {
-      const run = plant(null, TESTS, [["two", "size: 2", "size: 3"]], {
+      const run = plant(null, tests, [["two", "size: 2", "size: 3"]], {
         options,
       });
       expect([run.status, run.lines], run.error).toEqual([
