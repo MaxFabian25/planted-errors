@@ -2020,7 +2020,13 @@ describe("a Python test file", () => {
         `${PY_TEST.replace("unittest.main()", "unittest.main(exit=False)")}import value\nif not hasattr(value, "label"):\n    ${BANNER}\n    sys.exit(1)\n`,
       );
       const run = plant([["plant", "def label(", "def tag("]], [], py);
-      expect([run.status, run.lines], run.error).toEqual(crashed);
+      expect([run.status, run.lines], run.error).toEqual([
+        1,
+        [
+          `CRASHED plant: no failed test was named, the run ended with: ${"-".repeat(80)}`,
+          "0 of 1 plants caught",
+        ],
+      ]);
     });
 
     python("when a test fails as expected and a later step fails", () => {
@@ -2826,8 +2832,8 @@ describe("multi-file isolation and copy-on-write snapshots", () => {
       '  expect(fs.readFileSync(statePath, "utf8")).toBe("clean\\n");\n' +
       '  fs.writeFileSync(statePath, "mutated\\n");\n' +
       "  expect(double(3)).toBe(6);\n" +
-      "  expect(triple(3)).toBe(9);\n" +
-      "});\n";
+      "});\n" +
+      'test("triples", () => expect(triple(3)).toBe(9));\n';
     fs.writeFileSync(path.join(root, "code/value.test.ts"), depMutatingTest);
 
     const run = plant(
@@ -2838,7 +2844,7 @@ describe("multi-file isolation and copy-on-write snapshots", () => {
       0,
       [
         "CAUGHT triples: dep starts clean and write is isolated [AssertionError] failed",
-        "CAUGHT quadruples: dep starts clean and write is isolated [AssertionError] failed",
+        "CAUGHT quadruples: triples [AssertionError] failed",
         "2 of 2 plants caught",
       ],
     ]);
