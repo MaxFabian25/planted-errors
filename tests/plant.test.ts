@@ -1307,6 +1307,92 @@ describe("the folder and variables a test gets", () => {
   );
 
   unix(
+    "a start keeps a read-only leftover folder that it uses and restores its permissions",
+    async () => {
+      const tmp = path.join(base, "tmp");
+      fs.mkdirSync(tmp);
+      const used = await leftover(tmp);
+      const inside = path.join(used, "root");
+      fs.cpSync(root, inside, { recursive: true });
+      fs.chmodSync(used, 0o500);
+      try {
+        const tmpEnv = { TMPDIR: tmp, TEMP: tmp, TMP: tmp };
+        const first = Bun.spawnSync(
+          [
+            process.execPath,
+            "--no-env-file",
+            SCRIPT,
+            ...OUT,
+            "code/value.ts",
+            "code/value.test.ts",
+            writePlants([TRIPLED]),
+            inside,
+          ],
+          {
+            cwd: inside,
+            env: callerEnvironment(tmpEnv),
+            stdout: "pipe",
+            stderr: "pipe",
+          },
+        );
+        expect(
+          [first.exitCode, splitLines(first.stdout.toString())],
+          first.stderr.toString(),
+        ).toEqual(caught);
+        expect(first.stderr.toString()).toContain(`The tool keeps ${used}, `);
+        expect(first.stderr.toString()).not.toContain(
+          "The tool couldn't delete",
+        );
+        expect(fs.lstatSync(used).mode & 0o777).toBe(0o500);
+
+        const second = plant([TRIPLED], [], { env: tmpEnv, flags: OUT });
+        expect([second.status, second.lines], second.error).toEqual(caught);
+        expect(second.error).not.toContain("Removed ");
+        expect(fs.existsSync(path.join(inside, "code/value.ts"))).toBe(true);
+      } finally {
+        if (fs.existsSync(used)) fs.chmodSync(used, 0o700);
+      }
+    },
+  );
+
+  unix(
+    "a start keeps a leftover folder behind a symlink chain or a dangling symlink",
+    async () => {
+      const tmp = path.join(base, "tmp");
+      fs.mkdirSync(tmp);
+      const chained = await leftover(tmp);
+      const python = path.join(chained, "root/python");
+      fs.symlinkSync(process.execPath, python);
+      const myPython = path.join(base, "my-python");
+      fs.symlinkSync(python, myPython);
+
+      const dangled = await leftover(tmp);
+      const outLink = path.join(base, "out");
+      fs.symlinkSync(path.join(dangled, "root/future-file.txt"), outLink);
+
+      const loopA = path.join(base, "loop-a");
+      const loopB = path.join(base, "loop-b");
+      fs.symlinkSync(loopB, loopA);
+      fs.symlinkSync(loopA, loopB);
+
+      const first = await Effect.runPromise(
+        cleanTemporaryFolders({
+          baseDir: tmp,
+          used: [myPython, outLink, loopA],
+        }),
+      );
+      expect(first.removed).toBe(0);
+      expect(first.kept.toSorted()).toEqual([chained, dangled].toSorted());
+      expect(first.failures).toEqual([]);
+      expect(
+        await Effect.runPromise(cleanTemporaryFolders({ baseDir: tmp })),
+      ).toEqual({ removed: 0, kept: [], failures: [] });
+      expect(fs.existsSync(python)).toBe(true);
+      expect(fs.existsSync(path.join(dangled, "root"))).toBe(true);
+    },
+  );
+
+  unix(
     "a start stopped with SIGTERM while it cleans ends soon, and the next one finishes",
     async () => {
       const tmp = path.join(base, "tmp");

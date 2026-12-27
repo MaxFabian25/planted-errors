@@ -47,6 +47,7 @@ export interface ManagedFolder {
 export interface CleanupFailure {
   readonly folder: string;
   readonly reason: string;
+  readonly used?: boolean;
 }
 
 export interface CleanupResult {
@@ -274,18 +275,55 @@ const identity = (folder: string): Option.Option<string> => {
   }
 };
 
-const withParents = (file: string): ReadonlyArray<string> => {
-  const parent = path.dirname(file);
-  return parent === file ? [file] : [file, ...withParents(parent)];
+const MAX_SYMLINK_HOPS = 40;
+
+// Walks `file` component by component, expanding each symlink one hop at a time, and collects every real folder it
+// passes through (including intermediate symlink hops and parents of dangling targets).
+const walkPath = (file: string, real: Set<string>) => {
+  const start = path.resolve(file);
+  let current = path.parse(start).root;
+  const parts = start.slice(current.length).split(path.sep).filter(Boolean);
+  let hops = 0;
+  real.add(current);
+  while (parts.length > 0) {
+    const part = parts.shift();
+    if (part === undefined) break;
+    const next = path.join(current, part);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(next);
+    } catch {
+      break;
+    }
+    if (stat.isSymbolicLink()) {
+      if (hops >= MAX_SYMLINK_HOPS) break;
+      hops += 1;
+      let linkTarget: string;
+      try {
+        linkTarget = fs.readlinkSync(next);
+      } catch {
+        break;
+      }
+      const target = path.resolve(current, linkTarget);
+      current = path.parse(target).root;
+      real.add(current);
+      parts.unshift(
+        ...target.slice(current.length).split(path.sep).filter(Boolean),
+      );
+      continue;
+    }
+    current = next;
+    real.add(current);
+  }
 };
 
-// Every folder that one of these paths leads through, also behind a link in the middle of it. `named` has those whose
-// name is one of the tool's.
+// Every folder that one of these paths leads through, also behind a chain of links. `named` has those whose name is
+// one of the tool's.
 const foldersOn = (files: ReadonlyArray<string>) => {
-  const spelled = new Set(files.flatMap((file) => withParents(file)));
-  const real = new Set(
-    [...spelled].flatMap((file) => withParents(resolved(file))),
-  );
+  const real = new Set<string>();
+  for (const file of files) {
+    walkPath(file, real);
+  }
   return {
     identities: new Set(
       [...real].flatMap((file) => Option.toArray(identity(file))),
@@ -497,8 +535,27 @@ const settle = (
             fs.accessSync(path.dirname(folder), fs.constants.W_OK);
           }
           beforeUnlink();
-          // Without its lock, another start can have been faster.
-          if (!unlinkMark(folder)) return SKIP;
+          // A read-only folder that this start uses still has to lose its mark so a later start won't chmod and delete it.
+          let restoreMode: number | undefined;
+          if (used && process.platform !== "win32") {
+            const mode = fs.lstatSync(folder).mode & 0o777;
+            if ((mode & 0o200) === 0) {
+              fs.chmodSync(folder, mode | 0o200);
+              restoreMode = mode;
+            }
+          }
+          try {
+            // Without its lock, another start can have been faster.
+            if (!unlinkMark(folder)) return SKIP;
+          } finally {
+            if (restoreMode !== undefined) {
+              try {
+                fs.chmodSync(folder, restoreMode);
+              } catch {
+                // Keep any unlink error or outcome.
+              }
+            }
+          }
           if (used) return KEPT;
           deleteEmptied(folder, mark);
           return REMOVED;
@@ -727,7 +784,11 @@ export const cleanTemporaryFolders = Effect.fnUntraced(function* ({
     if (outcome.kind === "removed") removed += 1;
     else if (outcome.kind === "kept") kept.push(folder);
     else if (outcome.kind === "failed") {
-      failures.push({ folder, reason: outcome.reason });
+      failures.push(
+        inUse
+          ? { folder, reason: outcome.reason, used: true }
+          : { folder, reason: outcome.reason },
+      );
     }
   }
   return { removed, kept, failures };

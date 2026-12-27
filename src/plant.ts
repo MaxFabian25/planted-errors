@@ -1641,7 +1641,9 @@ const openBench = Effect.fnUntraced(function* (
   }
   for (const failure of cleaned.failures) {
     yield* stdio.err(
-      `The tool couldn't delete ${failure.folder}: ${failure.reason}\n`,
+      failure.used
+        ? `The tool couldn't remove the mark of ${failure.folder}, so a later start may delete it: ${failure.reason}\n`
+        : `The tool couldn't delete ${failure.folder}: ${failure.reason}\n`,
     );
   }
   if (cleaned.removed > 0) {
