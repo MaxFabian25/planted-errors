@@ -3,13 +3,25 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Effect, Option } from "effect";
-import { deleteFolder, message, PlantError, resolved } from "./files.ts";
+import {
+  deleteFolder,
+  makeWritable,
+  message,
+  PlantError,
+  resolved,
+} from "./files.ts";
 
 export const LOCK_NAME = ".planted-errors-lock";
-export const LOCK_MARKER = "planted-errors-lock-v1\n";
+
+// What the mark of a folder holds. The path and the folder's number on the disk tell the folder that the tool made from
+// one that somebody copied, moved or restored together with its mark.
+export const markOf = (folder: string) =>
+  Buffer.from(
+    `planted-errors-lock-v1\n${String(fs.lstatSync(folder, { bigint: true }).ino)}\n${folder}\n`,
+    "utf8",
+  );
 
 const PREFIX = "plant-";
-const MARKER = Buffer.from(LOCK_MARKER, "utf8");
 const LOCK_EX_NB = 2 | 4; // LOCK_EX | LOCK_NB on both Linux and macOS
 
 const GENERIC_READ_WRITE = 0xc0000000; // GENERIC_READ | GENERIC_WRITE
@@ -39,6 +51,8 @@ export interface CleanupFailure {
 
 export interface CleanupResult {
   readonly removed: number;
+  // The leftover folders that this start uses. They have no mark any more, so no start deletes them.
+  readonly kept: ReadonlyArray<string>;
   readonly failures: ReadonlyArray<CleanupFailure>;
 }
 
@@ -156,10 +170,10 @@ const lstatOption = (target: string) =>
     }
   });
 
-const readExactMarker = (fd: number) =>
+const holdsMark = (fd: number, mark: Buffer) =>
   Effect.try({
     try: () => {
-      const buffer = Buffer.alloc(MARKER.length + 1);
+      const buffer = Buffer.alloc(mark.length + 1);
       let total = 0;
       while (total < buffer.length) {
         const read = fs.readSync(
@@ -172,18 +186,23 @@ const readExactMarker = (fd: number) =>
         if (read === 0) break;
         total += read;
       }
-      return (
-        total === MARKER.length &&
-        buffer.subarray(0, MARKER.length).equals(MARKER)
-      );
+      return buffer.subarray(0, total).equals(mark);
     },
+    catch: toPlantError,
+  });
+
+// Deletes off the main thread, so that a signal is handled meanwhile.
+const deleteAsync = (target: string) =>
+  Effect.tryPromise({
+    // oxlint-disable-next-line anti-slop/require-try-promise-abort-signal -- `rm` takes no signal. An interruption goes on without it, and the program then exits.
+    try: () => fs.promises.rm(target, { recursive: true, force: true }),
     catch: toPlantError,
   });
 
 // Deletes everything inside `folder` except the lock file, so a kill mid-deletion still leaves the folder marked for
 // the next start to finish.
-const deleteContentsExceptLock = (folder: string) =>
-  Effect.try({
+const deleteContentsExceptLock = Effect.fnUntraced(function* (folder: string) {
+  const entries = yield* Effect.try({
     try: () => {
       if (process.platform !== "win32") {
         try {
@@ -192,23 +211,88 @@ const deleteContentsExceptLock = (folder: string) =>
           // Leave permission errors for readdirSync below.
         }
       }
-      for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
-        if (entry.name === LOCK_NAME) continue;
-        const child = path.join(folder, entry.name);
-        if (entry.isDirectory()) {
-          deleteFolder(child);
-        } else {
-          try {
-            fs.rmSync(child, { force: true });
-          } catch {
-            if (entry.isFile()) fs.chmodSync(child, 0o600);
-            fs.rmSync(child, { force: true });
-          }
-        }
-      }
+      return fs.readdirSync(folder, { withFileTypes: true });
     },
     catch: toPlantError,
   });
+  for (const entry of entries) {
+    if (entry.name === LOCK_NAME) continue;
+    const child = path.join(folder, entry.name);
+    yield* deleteAsync(child).pipe(
+      Effect.catchTag("PlantError", () =>
+        Effect.try({
+          try: () => {
+            if (entry.isDirectory()) makeWritable(child);
+            else if (entry.isFile()) fs.chmodSync(child, 0o600);
+          },
+          catch: toPlantError,
+        }).pipe(Effect.andThen(deleteAsync(child))),
+      ),
+    );
+  }
+});
+
+// Unlinks the mark of `folder` and says whether it was still there.
+const unlinkMark = (folder: string) => {
+  try {
+    fs.unlinkSync(path.join(folder, LOCK_NAME));
+    return true;
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+      return false;
+    }
+    throw error;
+  }
+};
+
+// Deletes a folder that holds nothing any more. When that fails, because a program still writes there, the folder gets
+// its mark back, so that a later start tries again.
+const deleteEmptied = (folder: string, mark: Buffer) => {
+  try {
+    if (process.platform === "win32") deleteFolder(folder);
+    else fs.rmdirSync(folder);
+  } catch (error) {
+    try {
+      fs.writeFileSync(path.join(folder, LOCK_NAME), mark, {
+        flag: "wx",
+        mode: 0o600,
+      });
+    } catch {
+      // The first error says what is wrong.
+    }
+    throw error;
+  }
+};
+
+// Which folder a path leads to, whatever its spelling, such as another case on macOS or a short name on Windows.
+const identity = (folder: string): Option.Option<string> => {
+  try {
+    const { dev, ino } = fs.statSync(folder, { bigint: true });
+    return Option.some(`${String(dev)}:${String(ino)}`);
+  } catch {
+    return Option.none();
+  }
+};
+
+const withParents = (file: string): ReadonlyArray<string> => {
+  const parent = path.dirname(file);
+  return parent === file ? [file] : [file, ...withParents(parent)];
+};
+
+// Every folder that one of these paths leads through, also behind a link in the middle of it. `named` has those whose
+// name is one of the tool's.
+const foldersOn = (files: ReadonlyArray<string>) => {
+  const spelled = new Set(files.flatMap((file) => withParents(file)));
+  const real = new Set(
+    [...spelled].flatMap((file) => withParents(resolved(file))),
+  );
+  return {
+    identities: new Set(
+      [...real].flatMap((file) => Option.toArray(identity(file))),
+    ),
+    named: [...real].filter((file) => path.basename(file).startsWith(PREFIX)),
+  };
+};
 
 const lockUnixFolder = Effect.fnUntraced(function* (
   folder: string,
@@ -242,13 +326,14 @@ const lockUnixFolder = Effect.fnUntraced(function* (
     }
     yield* Effect.try({
       try: () => {
+        const mark = markOf(folder);
         let offset = 0;
-        while (offset < MARKER.length) {
+        while (offset < mark.length) {
           offset += fs.writeSync(
             fd,
-            MARKER,
+            mark,
             offset,
-            MARKER.length - offset,
+            mark.length - offset,
             offset,
           );
         }
@@ -266,6 +351,10 @@ const lockWindowsFolder = Effect.fnUntraced(function* (
   win32: Win32LockApi,
 ) {
   const lockPath = path.join(folder, LOCK_NAME);
+  const mark = yield* Effect.try({
+    try: () => markOf(folder),
+    catch: toPlantError,
+  });
   const handle = yield* Effect.sync(() => {
     const nameBuffer = Buffer.from(`${winPath(lockPath)}\0`, "utf16le");
     return win32.CreateFileW(
@@ -293,12 +382,12 @@ const lockWindowsFolder = Effect.fnUntraced(function* (
     const written = new Uint32Array(1);
     const result = win32.WriteFile(
       handle,
-      ptr(MARKER),
-      MARKER.length,
+      ptr(mark),
+      mark.length,
       ptr(written),
       null,
     );
-    return result !== 0 && written[0] === MARKER.length;
+    return result !== 0 && written[0] === mark.length;
   });
   if (!ok) {
     close();
@@ -359,44 +448,72 @@ export const createTemporaryFolder = Effect.fnUntraced(function* (
 export const removeTemporaryFolder = Effect.fnUntraced(function* (
   folder: ManagedFolder,
 ): Effect.fn.Return<void, PlantError> {
-  const lockPath = path.join(folder.path, LOCK_NAME);
   yield* Effect.gen(function* () {
     const exists = yield* Effect.sync(() => fs.existsSync(folder.path));
     if (!exists) return;
     yield* deleteContentsExceptLock(folder.path);
-    if (process.platform === "win32") {
-      yield* Effect.sync(folder.close);
-      yield* Effect.try({
-        try: () => {
-          fs.rmSync(lockPath, { force: true });
-          deleteFolder(folder.path);
-        },
-        catch: toPlantError,
-      });
-    } else {
-      // Check that the parent allows removing `folder` before unlinking the mark, so a failed delete leaves it marked.
-      yield* Effect.try({
-        try: () => {
-          fs.accessSync(path.dirname(folder.path), fs.constants.W_OK);
-          fs.rmSync(lockPath, { force: true });
-          fs.rmdirSync(folder.path);
-        },
-        catch: toPlantError,
-      });
-    }
+    // Windows can't delete a file that is open.
+    if (process.platform === "win32") yield* Effect.sync(folder.close);
+    yield* Effect.try({
+      try: () => {
+        const mark = markOf(folder.path);
+        fs.accessSync(path.dirname(folder.path), fs.constants.W_OK);
+        unlinkMark(folder.path);
+        deleteEmptied(folder.path, mark);
+      },
+      catch: toPlantError,
+    });
   }).pipe(Effect.ensuring(Effect.sync(folder.close)));
 });
 
 type CleanOutcome =
   | { readonly kind: "skip" }
   | { readonly kind: "removed" }
+  | { readonly kind: "kept" }
   | { readonly kind: "failed"; readonly reason: string };
 
 const SKIP: CleanOutcome = { kind: "skip" };
 const REMOVED: CleanOutcome = { kind: "removed" };
+const KEPT: CleanOutcome = { kind: "kept" };
+
+const markOption = (folder: string) =>
+  Effect.try({ try: () => markOf(folder), catch: toPlantError }).pipe(
+    Effect.option,
+  );
+
+// Deletes a leftover folder whose lock the caller holds. One that this start uses loses its mark instead, because what
+// is in it is somebody's work from now on.
+const settle = (
+  folder: string,
+  mark: Buffer,
+  used: boolean,
+  beforeUnlink: () => void,
+) =>
+  (used ? Effect.void : deleteContentsExceptLock(folder)).pipe(
+    Effect.andThen(
+      Effect.try({
+        try: (): CleanOutcome => {
+          if (!used) {
+            fs.accessSync(path.dirname(folder), fs.constants.W_OK);
+          }
+          beforeUnlink();
+          // Without its lock, another start can have been faster.
+          if (!unlinkMark(folder)) return SKIP;
+          if (used) return KEPT;
+          deleteEmptied(folder, mark);
+          return REMOVED;
+        },
+        catch: toPlantError,
+      }),
+    ),
+    Effect.catchTag("PlantError", (error) =>
+      Effect.succeed<CleanOutcome>({ kind: "failed", reason: error.message }),
+    ),
+  );
 
 const cleanUnixCandidate = Effect.fnUntraced(function* (
   folderPath: string,
+  used: boolean,
   currentUid: number | undefined,
   flock: UnixFlock,
 ): Effect.fn.Return<CleanOutcome> {
@@ -445,7 +562,9 @@ const cleanUnixCandidate = Effect.fnUntraced(function* (
     if (currentUid !== undefined && openedStat.uid !== currentUid) return SKIP;
     const locked = yield* Effect.sync(() => flock(fd, LOCK_EX_NB) === 0);
     if (!locked) return SKIP;
-    const matched = yield* readExactMarker(fd);
+    const mark = yield* markOption(folderPath);
+    if (Option.isNone(mark)) return SKIP;
+    const matched = yield* holdsMark(fd, mark.value);
     if (!matched) return SKIP;
 
     // Re-check paths after locking so a concurrent cleanup or swap cannot redirect deletion.
@@ -466,22 +585,7 @@ const cleanUnixCandidate = Effect.fnUntraced(function* (
       return SKIP;
     }
 
-    return yield* deleteContentsExceptLock(folderPath).pipe(
-      Effect.andThen(
-        Effect.try({
-          try: () => {
-            fs.accessSync(path.dirname(folderPath), fs.constants.W_OK);
-            fs.unlinkSync(lockPath);
-            fs.rmdirSync(folderPath);
-          },
-          catch: toPlantError,
-        }),
-      ),
-      Effect.as(REMOVED),
-      Effect.catchTag("PlantError", (error) =>
-        Effect.succeed<CleanOutcome>({ kind: "failed", reason: error.message }),
-      ),
-    );
+    return yield* settle(folderPath, mark.value, used, () => {});
   }).pipe(
     Effect.catchTag("PlantError", () => Effect.succeed(SKIP)),
     Effect.ensuring(closeFd),
@@ -490,6 +594,7 @@ const cleanUnixCandidate = Effect.fnUntraced(function* (
 
 const cleanWindowsCandidate = Effect.fnUntraced(function* (
   folderPath: string,
+  used: boolean,
   win32: Win32LockApi,
 ): Effect.fn.Return<CleanOutcome> {
   const maybeDir = yield* lstatOption(folderPath);
@@ -526,8 +631,11 @@ const cleanWindowsCandidate = Effect.fnUntraced(function* (
     win32.CloseHandle(handle);
   };
   return yield* Effect.gen(function* () {
+    const maybeMark = yield* markOption(folderPath);
+    if (Option.isNone(maybeMark)) return SKIP;
+    const mark = maybeMark.value;
     const matched = yield* Effect.sync(() => {
-      const buffer = Buffer.alloc(MARKER.length + 1);
+      const buffer = Buffer.alloc(mark.length + 1);
       const readCount = new Uint32Array(1);
       const ok = win32.ReadFile(
         handle,
@@ -538,8 +646,8 @@ const cleanWindowsCandidate = Effect.fnUntraced(function* (
       );
       return (
         ok !== 0 &&
-        readCount[0] === MARKER.length &&
-        buffer.subarray(0, MARKER.length).equals(MARKER)
+        readCount[0] === mark.length &&
+        buffer.subarray(0, mark.length).equals(mark)
       );
     });
     if (!matched) return SKIP;
@@ -553,53 +661,31 @@ const cleanWindowsCandidate = Effect.fnUntraced(function* (
       return SKIP;
     }
 
-    return yield* deleteContentsExceptLock(folderPath).pipe(
-      Effect.andThen(Effect.sync(close)),
-      Effect.andThen(
-        Effect.try({
-          try: () => {
-            try {
-              fs.unlinkSync(lockPath);
-            } catch (error) {
-              if (
-                error instanceof Error &&
-                "code" in error &&
-                error.code === "ENOENT"
-              ) {
-                return false;
-              }
-              return error;
-            }
-            deleteFolder(folderPath);
-            return true;
-          },
-          catch: toPlantError,
-        }),
-      ),
-      Effect.map((result): CleanOutcome => {
-        if (result === true) return REMOVED;
-        if (result === false) return SKIP;
-        return { kind: "failed", reason: message(result) };
-      }),
-      Effect.catchTag("PlantError", (error) =>
-        Effect.succeed<CleanOutcome>({ kind: "failed", reason: error.message }),
-      ),
-    );
+    // Windows can't delete a file that is open.
+    return yield* settle(folderPath, mark, used, close);
   }).pipe(Effect.ensuring(Effect.sync(close)));
 });
 
 // Removes marked temporary folders left behind by dead runs in `baseDir`. Folders owned by another user, symlinks,
-// folders without a valid mark, and folders whose lock is held by a live run are left alone.
-export const cleanTemporaryFolders = Effect.fnUntraced(function* (
-  baseDir?: string,
-  currentUid?: number,
-): Effect.fn.Return<CleanupResult> {
+// folders without a valid mark, and folders whose lock is held by a live run are left alone. One that a path in `used`
+// leads through stays too, and loses its mark. That goes for one outside `baseDir` as well, because a start with another
+// temporary folder can clean there.
+export const cleanTemporaryFolders = Effect.fnUntraced(function* ({
+  baseDir,
+  currentUid,
+  used = [],
+}: {
+  readonly baseDir?: string;
+  readonly currentUid?: number;
+  readonly used?: ReadonlyArray<string>;
+} = {}): Effect.fn.Return<CleanupResult> {
+  const nothing: CleanupResult = { removed: 0, kept: [], failures: [] };
   const resolvedBase =
     baseDir ??
     (yield* defaultBaseDir.pipe(
       Effect.catchTag("PlantError", () => Effect.succeed("")),
     ));
-  if (resolvedBase === "") return { removed: 0, failures: [] };
+  if (resolvedBase === "") return nothing;
 
   const uid =
     currentUid ??
@@ -615,33 +701,34 @@ export const cleanTemporaryFolders = Effect.fnUntraced(function* (
     }
   });
 
-  let removed = 0;
-  const failures: Array<CleanupFailure> = [];
-  if (process.platform === "win32") {
-    const api = yield* win32Api;
-    if (Option.isNone(api)) return { removed: 0, failures: [] };
-    for (const entry of entries) {
-      if (!entry.name.startsWith(PREFIX) || !entry.isDirectory()) continue;
-      const folderPath = path.join(resolvedBase, entry.name);
-      const outcome = yield* cleanWindowsCandidate(folderPath, api.value);
-      if (outcome.kind === "removed") removed += 1;
-      else if (outcome.kind === "failed") {
-        failures.push({ folder: folderPath, reason: outcome.reason });
-      }
-    }
-    return { removed, failures };
-  }
+  const { identities, named } = yield* Effect.sync(() => foldersOn(used));
+  const candidates = new Set([
+    ...entries
+      .filter((entry) => entry.name.startsWith(PREFIX) && entry.isDirectory())
+      .map((entry) => path.join(resolvedBase, entry.name)),
+    ...named,
+  ]);
+  const windows = process.platform === "win32" ? yield* win32Api : undefined;
+  const flock = yield* unixFlock;
 
-  const api = yield* unixFlock;
-  if (Option.isNone(api)) return { removed: 0, failures: [] };
-  for (const entry of entries) {
-    if (!entry.name.startsWith(PREFIX) || !entry.isDirectory()) continue;
-    const folderPath = path.join(resolvedBase, entry.name);
-    const outcome = yield* cleanUnixCandidate(folderPath, uid, api.value);
+  let removed = 0;
+  const kept: Array<string> = [];
+  const failures: Array<CleanupFailure> = [];
+  for (const folder of candidates) {
+    const inUse = yield* Effect.sync(() =>
+      Option.exists(identity(folder), (id) => identities.has(id)),
+    );
+    let outcome: CleanOutcome = { kind: "skip" };
+    if (windows !== undefined && Option.isSome(windows)) {
+      outcome = yield* cleanWindowsCandidate(folder, inUse, windows.value);
+    } else if (Option.isSome(flock)) {
+      outcome = yield* cleanUnixCandidate(folder, inUse, uid, flock.value);
+    }
     if (outcome.kind === "removed") removed += 1;
+    else if (outcome.kind === "kept") kept.push(folder);
     else if (outcome.kind === "failed") {
-      failures.push({ folder: folderPath, reason: outcome.reason });
+      failures.push({ folder, reason: outcome.reason });
     }
   }
-  return { removed, failures };
+  return { removed, kept, failures };
 });

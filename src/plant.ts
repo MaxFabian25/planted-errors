@@ -1068,31 +1068,11 @@ const copyEntry = (
   );
 };
 
-// Copies a folder synchronously for direct callers such as cloneSnapshot.
-const copyTree = (
-  from: string,
-  to: string,
-  leftOut: ReadonlySet<string>,
-  realRoot: string,
-) => {
-  const pending: Array<readonly [string, string]> = [[from, to]];
-  for (;;) {
-    const next = pending.pop();
-    if (next === undefined) return;
-    const [dirFrom, dirTo] = next;
-    fs.mkdirSync(dirTo, { recursive: true });
-    for (const entry of fs.readdirSync(dirFrom, { withFileTypes: true })) {
-      const child = copyEntry(dirFrom, dirTo, entry, leftOut, realRoot);
-      if (child !== undefined) pending.push(child);
-    }
-  }
-};
-
 // How often a large copy gives way to the event loop so SIGTERM/SIGINT interrupt it within a fraction of a second.
 const COPY_YIELD_MS = 15;
 
-// Interruptible version of copyTree that yields between files so signals stop large copies promptly.
-const copyTreeEffect = Effect.fnUntraced(function* (
+// Copies a folder and yields between files, so that signals stop large copies promptly.
+const copyTree = Effect.fnUntraced(function* (
   from: string,
   to: string,
   leftOut: ReadonlySet<string>,
@@ -1149,32 +1129,7 @@ const cowCommand = (snapshot: string, to: string) =>
 
 // Clones an already-validated snapshot into an independent copy, using copy-on-write where supported and
 // falling back to a full copy when the filesystem or platform does not support reflinks.
-export const cloneSnapshot = (
-  snapshot: string,
-  to: string,
-  cowState: CowState,
-): "cow" | "copy" => {
-  if (
-    cowState.supported &&
-    (process.platform === "darwin" || process.platform === "linux")
-  ) {
-    const cloned = Bun.spawnSync([...cowCommand(snapshot, to)], {
-      stdout: "ignore",
-      stderr: "ignore",
-    });
-    if (cloned.exitCode === 0) {
-      return "cow";
-    }
-    fs.rmSync(to, { recursive: true, force: true });
-    cowState.supported = false;
-  }
-  const realSnapshot = fs.realpathSync(snapshot);
-  copyTree(realSnapshot, to, new Set(), realSnapshot);
-  return "copy";
-};
-
-// Interruptible cloneSnapshot for runs outside an overlay sandbox.
-const cloneSnapshotEffect = Effect.fnUntraced(function* (
+export const cloneSnapshot = Effect.fnUntraced(function* (
   snapshot: string,
   to: string,
   cowState: CowState,
@@ -1214,7 +1169,7 @@ const cloneSnapshotEffect = Effect.fnUntraced(function* (
     try: () => fs.realpathSync(snapshot),
     catch: (error) => new PlantError({ message: message(error) }),
   });
-  yield* copyTreeEffect(realSnapshot, to, new Set(), realSnapshot);
+  yield* copyTree(realSnapshot, to, new Set(), realSnapshot);
 });
 
 // The file that takes the planted text: one of the copy, or for an overlay a new one in the folder that holds the copy's
@@ -1362,7 +1317,7 @@ const run = (
       catch: (error) => new PlantError({ message: message(error) }),
     });
     if (!sandbox.overlay) {
-      yield* cloneSnapshotEffect(snapshot, copy, bench.cowState);
+      yield* cloneSnapshot(snapshot, copy, bench.cowState);
     }
     const started = yield* Effect.try({
       try: () => {
@@ -1619,13 +1574,54 @@ const chooseRunner = Effect.fnUntraced(function* (
   return found.value;
 });
 
-// Says that the machine is busy, starts the sandbox and takes the snapshot that every run starts from.
+// Every path that this start can use, so that the cleanup keeps the folders that hold one. An argument or a variable that
+// is no path does no harm here.
+const pathsInUse = (
+  { positional, tests, interpreter, testArguments }: Arguments,
+  environment: Machine["Service"]["environment"],
+  root: string,
+): ReadonlyArray<string> => {
+  const here = process.cwd();
+  const named = [
+    ...positional,
+    ...tests,
+    ...Option.toArray(interpreter),
+    // An argument can be an option with a path, as in `--config=FILE`.
+    ...testArguments.flatMap((argument) => [
+      argument,
+      argument.slice(argument.indexOf("=") + 1),
+    ]),
+  ];
+  const variables = Object.entries(environment)
+    // Only the shell's memory of where it was before.
+    .filter(([name]) => name !== "OLDPWD")
+    .flatMap(([, value]) => [
+      value ?? "",
+      ...(value ?? "").split(path.delimiter),
+    ])
+    .filter((part) => path.isAbsolute(part));
+  return [
+    here,
+    root,
+    process.execPath,
+    Bun.main,
+    ...named.flatMap((name) => [
+      path.resolve(here, name),
+      path.resolve(root, name),
+    ]),
+    ...variables,
+  ];
+};
+
+// Clears what earlier runs left, says that the machine is busy, starts the sandbox and takes the snapshot that every run
+// starts from.
 const openBench = Effect.fnUntraced(function* (
-  { keepGit, network, protect, rule, testArguments }: Arguments,
+  options: Arguments,
   program: Program,
   root: string,
   needed: ReadonlyArray<string>,
 ) {
+  const { keepGit, network, protect, rule, testArguments } = options;
   const stdio = yield* Stdio;
   const machine = yield* Machine;
   if (keepGit && isFile(path.join(root, ".git"))) {
@@ -1635,7 +1631,14 @@ const openBench = Effect.fnUntraced(function* (
         "Give a ROOT whose .git is a folder, such as a clone.",
     });
   }
-  const cleaned = yield* cleanTemporaryFolders();
+  const cleaned = yield* cleanTemporaryFolders({
+    used: pathsInUse(options, machine.environment, root),
+  });
+  for (const folder of cleaned.kept) {
+    yield* stdio.err(
+      `The tool keeps ${folder}, which an earlier run left behind, because this start uses it. Delete it yourself when you don't need it any more.\n`,
+    );
+  }
   for (const failure of cleaned.failures) {
     yield* stdio.err(
       `The tool couldn't delete ${failure.folder}: ${failure.reason}\n`,
@@ -1677,7 +1680,7 @@ const openBench = Effect.fnUntraced(function* (
   const leftOut = new Set(
     LEFT_OUT.filter((name) => !(keepGit && name === ".git")),
   );
-  yield* copyTreeEffect(root, bench.snapshot, leftOut, root);
+  yield* copyTree(root, bench.snapshot, leftOut, root);
   const missing = [bench.folder, ...needed].find(
     (file) =>
       !fs.existsSync(path.join(bench.snapshot, path.relative(root, file))),
