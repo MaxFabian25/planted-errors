@@ -39,7 +39,7 @@ export const resolved = (file: string): string => {
 export const slashes = (file: string) => file.split(path.sep).join("/");
 
 // Lets the tool delete what a folder holds. A symlink is left alone, because it can lead out of the folder.
-const makeWritable = (folder: string) => {
+export const makeWritable = (folder: string) => {
   fs.chmodSync(folder, 0o700);
   for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
     if (entry.isDirectory()) {

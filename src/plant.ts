@@ -22,7 +22,6 @@ import {
   testFinder,
 } from "./diff.ts";
 import {
-  deleteFolder,
   isFile,
   isUnder,
   message,
@@ -38,11 +37,16 @@ import {
   NO_SANDBOX,
   openSandbox,
   prepare,
-  temporaryFolder,
   unprotected,
   withHandles,
 } from "./sandbox.ts";
 import { runScript, splitLines, Stdio } from "./stdio.ts";
+import type { ManagedFolder } from "./temporary.ts";
+import {
+  cleanTemporaryFolders,
+  createTemporaryFolder,
+  removeTemporaryFolder,
+} from "./temporary.ts";
 
 // What a program that holds this engine says in its own words.
 export interface Program {
@@ -1029,73 +1033,144 @@ const validateLink = (linkPath: string, realRoot: string) => {
   return linkTarget;
 };
 
-// Copies a folder with its symlinks, leaving out every entry with a name in leftOut and every virtual environment,
-// rejecting symlinks that escape realRoot, and refusing a named pipe or device instead of reading it forever.
-const copyTree = (
+// Copies one directory entry, leaving out names in leftOut and virtual environments, rejecting escaping symlinks and
+// special files, and returning a subdirectory pair when the entry should be walked.
+const copyEntry = (
+  from: string,
+  to: string,
+  entry: fs.Dirent,
+  leftOut: ReadonlySet<string>,
+  realRoot: string,
+): readonly [string, string] | undefined => {
+  const source = path.join(from, entry.name);
+  if (
+    leftOut.has(entry.name) ||
+    (entry.isDirectory() && fs.existsSync(path.join(source, "pyvenv.cfg")))
+  ) {
+    return undefined;
+  }
+  const target = path.join(to, entry.name);
+  if (entry.isSymbolicLink()) {
+    const linkTarget = validateLink(source, realRoot);
+    fs.symlinkSync(linkTarget, target);
+    return undefined;
+  }
+  if (entry.isDirectory()) {
+    return [source, target];
+  }
+  if (entry.isFile()) {
+    // This makes a full copy where the file system can't clone.
+    fs.copyFileSync(source, target, fs.constants.COPYFILE_FICLONE);
+    return undefined;
+  }
+  throw new Error(
+    `\`${source}\` is a ${entry.isFIFO() ? "named pipe" : "special file"}`,
+  );
+};
+
+// How often a large copy gives way to the event loop so SIGTERM/SIGINT interrupt it within a fraction of a second.
+const COPY_YIELD_MS = 15;
+
+// Copies a folder and yields between files, so that signals stop large copies promptly.
+const copyTree = Effect.fnUntraced(function* (
   from: string,
   to: string,
   leftOut: ReadonlySet<string>,
   realRoot: string,
-) => {
-  fs.mkdirSync(to, { recursive: true });
-  for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
-    const source = path.join(from, entry.name);
-    if (
-      leftOut.has(entry.name) ||
-      (entry.isDirectory() && fs.existsSync(path.join(source, "pyvenv.cfg")))
-    ) {
-      continue;
+) {
+  const pending: Array<readonly [string, string]> = [[from, to]];
+  let lastYield = performance.now();
+  for (;;) {
+    const next = pending.pop();
+    if (next === undefined) return;
+    const [dirFrom, dirTo] = next;
+    const entries = yield* Effect.try({
+      try: () => {
+        fs.mkdirSync(dirTo, { recursive: true });
+        return fs.readdirSync(dirFrom, { withFileTypes: true });
+      },
+      catch: (error) => new PlantError({ message: message(error) }),
+    });
+    if (performance.now() - lastYield >= COPY_YIELD_MS) {
+      yield* Effect.yieldNow;
+      lastYield = performance.now();
     }
-    const target = path.join(to, entry.name);
-    if (entry.isSymbolicLink()) {
-      const linkTarget = validateLink(source, realRoot);
-      fs.symlinkSync(linkTarget, target);
-    } else if (entry.isDirectory()) {
-      copyTree(source, target, leftOut, realRoot);
-    } else if (entry.isFile()) {
-      // This makes a full copy where the file system can't clone.
-      fs.copyFileSync(source, target, fs.constants.COPYFILE_FICLONE);
-    } else {
-      throw new Error(
-        `\`${source}\` is a ${entry.isFIFO() ? "named pipe" : "special file"}`,
-      );
+    let index = 0;
+    while (index < entries.length) {
+      yield* Effect.try({
+        try: () => {
+          while (index < entries.length) {
+            const entry = entries[index];
+            index += 1;
+            if (entry === undefined) break;
+            const child = copyEntry(dirFrom, dirTo, entry, leftOut, realRoot);
+            if (child !== undefined) pending.push(child);
+            if (performance.now() - lastYield >= COPY_YIELD_MS) break;
+          }
+        },
+        catch: (error) => new PlantError({ message: message(error) }),
+      });
+      if (performance.now() - lastYield >= COPY_YIELD_MS) {
+        yield* Effect.yieldNow;
+        lastYield = performance.now();
+      }
     }
   }
-};
+});
 
 export interface CowState {
   supported: boolean;
 }
 
+const cowCommand = (snapshot: string, to: string) =>
+  process.platform === "darwin"
+    ? (["cp", "-cR", snapshot, to] as const)
+    : (["cp", "-a", "--reflink=always", snapshot, to] as const);
+
 // Clones an already-validated snapshot into an independent copy, using copy-on-write where supported and
 // falling back to a full copy when the filesystem or platform does not support reflinks.
-export const cloneSnapshot = (
+export const cloneSnapshot = Effect.fnUntraced(function* (
   snapshot: string,
   to: string,
   cowState: CowState,
-): "cow" | "copy" => {
+) {
   if (
     cowState.supported &&
     (process.platform === "darwin" || process.platform === "linux")
   ) {
-    const args =
-      process.platform === "darwin"
-        ? ["cp", "-cR", snapshot, to]
-        : ["cp", "-a", "--reflink=always", snapshot, to];
-    const cloned = Bun.spawnSync(args, {
-      stdout: "ignore",
-      stderr: "ignore",
+    const spawned = yield* Effect.try({
+      try: () =>
+        Bun.spawn([...cowCommand(snapshot, to)], {
+          stdout: "ignore",
+          stderr: "ignore",
+        }),
+      catch: (error) => new PlantError({ message: message(error) }),
     });
-    if (cloned.exitCode === 0) {
-      return "cow";
+    const exitCode = yield* Effect.promise(() => spawned.exited).pipe(
+      Effect.onInterrupt(() =>
+        Effect.promise(() => {
+          spawned.kill("SIGKILL");
+          return spawned.exited;
+        }),
+      ),
+    );
+    if (exitCode === 0) {
+      return;
     }
-    fs.rmSync(to, { recursive: true, force: true });
+    yield* Effect.try({
+      try: () => {
+        fs.rmSync(to, { recursive: true, force: true });
+      },
+      catch: (error) => new PlantError({ message: message(error) }),
+    });
     cowState.supported = false;
   }
-  const realSnapshot = fs.realpathSync(snapshot);
-  copyTree(realSnapshot, to, new Set(), realSnapshot);
-  return "copy";
-};
+  const realSnapshot = yield* Effect.try({
+    try: () => fs.realpathSync(snapshot),
+    catch: (error) => new PlantError({ message: message(error) }),
+  });
+  yield* copyTree(realSnapshot, to, new Set(), realSnapshot);
+});
 
 // The file that takes the planted text: one of the copy, or for an overlay a new one in the folder that holds the copy's
 // changes.
@@ -1223,13 +1298,11 @@ const run = (
   Effect.gen(function* () {
     const { snapshot, sandbox, root, folder, copyName, testArguments } = bench;
     const machine = yield* Machine;
-    const scratch = yield* Effect.acquireRelease(
-      Effect.try({
-        try: () => temporaryFolder("plant-"),
-        catch: (error) => new PlantError({ message: message(error) }),
-      }),
+    const scratchFolder = yield* Effect.acquireRelease(
+      createTemporaryFolder("plant-"),
       removeFolder,
     );
+    const scratch = scratchFolder.path;
     const copy = path.join(scratch, copyName);
     const beside = (name: string) => path.join(scratch, `${copyName}.${name}`);
     const outputFile = beside("output");
@@ -1237,12 +1310,17 @@ const run = (
     const reached = beside("reached");
     const cwd = path.join(copy, path.relative(root, folder));
     const place = { scratch, snapshot, root, copy, cwd, beside };
-    const started = yield* Effect.try({
+    yield* Effect.try({
       try: () => {
         prepare(place, sandbox.overlay);
-        if (!sandbox.overlay) {
-          cloneSnapshot(snapshot, copy, bench.cowState);
-        }
+      },
+      catch: (error) => new PlantError({ message: message(error) }),
+    });
+    if (!sandbox.overlay) {
+      yield* cloneSnapshot(snapshot, copy, bench.cowState);
+    }
+    const started = yield* Effect.try({
+      try: () => {
         if (Option.isSome(mutation)) {
           const { relPath, text } = mutation.value;
           const file = sandbox.overlay
@@ -1365,16 +1443,13 @@ const run = (
 
 // Deletes a folder that the tool made, also when TEST left a read-only folder in it. One that can't be deleted is named
 // on stderr, and the run goes on.
-const removeFolder = (folder: string) =>
-  Effect.try({
-    try: () => {
-      deleteFolder(folder);
-    },
-    catch: (error) => new PlantError({ message: message(error) }),
-  }).pipe(
+const removeFolder = (folder: ManagedFolder) =>
+  removeTemporaryFolder(folder).pipe(
     Effect.catchTag("PlantError", (error) =>
       Effect.flatMap(Stdio, (stdio) =>
-        stdio.err(`The tool couldn't delete ${folder}: ${error.message}\n`),
+        stdio.err(
+          `The tool couldn't delete ${folder.path}: ${error.message}\n`,
+        ),
       ),
     ),
   );
@@ -1499,13 +1574,54 @@ const chooseRunner = Effect.fnUntraced(function* (
   return found.value;
 });
 
-// Says that the machine is busy, starts the sandbox and takes the snapshot that every run starts from.
+// Every path that this start can use, so that the cleanup keeps the folders that hold one. An argument or a variable that
+// is no path does no harm here.
+const pathsInUse = (
+  { positional, tests, interpreter, testArguments }: Arguments,
+  environment: Machine["Service"]["environment"],
+  root: string,
+): ReadonlyArray<string> => {
+  const here = process.cwd();
+  const named = [
+    ...positional,
+    ...tests,
+    ...Option.toArray(interpreter),
+    // An argument can be an option with a path, as in `--config=FILE`.
+    ...testArguments.flatMap((argument) => [
+      argument,
+      argument.slice(argument.indexOf("=") + 1),
+    ]),
+  ];
+  const variables = Object.entries(environment)
+    // Only the shell's memory of where it was before.
+    .filter(([name]) => name !== "OLDPWD")
+    .flatMap(([, value]) => [
+      value ?? "",
+      ...(value ?? "").split(path.delimiter),
+    ])
+    .filter((part) => path.isAbsolute(part));
+  return [
+    here,
+    root,
+    process.execPath,
+    Bun.main,
+    ...named.flatMap((name) => [
+      path.resolve(here, name),
+      path.resolve(root, name),
+    ]),
+    ...variables,
+  ];
+};
+
+// Clears what earlier runs left, says that the machine is busy, starts the sandbox and takes the snapshot that every run
+// starts from.
 const openBench = Effect.fnUntraced(function* (
-  { keepGit, network, protect, rule, testArguments }: Arguments,
+  options: Arguments,
   program: Program,
   root: string,
   needed: ReadonlyArray<string>,
 ) {
+  const { keepGit, network, protect, rule, testArguments } = options;
   const stdio = yield* Stdio;
   const machine = yield* Machine;
   if (keepGit && isFile(path.join(root, ".git"))) {
@@ -1514,6 +1630,26 @@ const openBench = Effect.fnUntraced(function* (
         `${path.join(root, ".git")} is a file, as in a linked worktree, so each copy would share its index and branches. ` +
         "Give a ROOT whose .git is a folder, such as a clone.",
     });
+  }
+  const cleaned = yield* cleanTemporaryFolders({
+    used: pathsInUse(options, machine.environment, root),
+  });
+  for (const folder of cleaned.kept) {
+    yield* stdio.err(
+      `The tool keeps ${folder}, which an earlier run left behind, because this start uses it. Delete it yourself when you don't need it any more.\n`,
+    );
+  }
+  for (const failure of cleaned.failures) {
+    yield* stdio.err(
+      failure.used
+        ? `The tool couldn't remove the mark of ${failure.folder}, so a later start may delete it: ${failure.reason}\n`
+        : `The tool couldn't delete ${failure.folder}: ${failure.reason}\n`,
+    );
+  }
+  if (cleaned.removed > 0) {
+    yield* stdio.err(
+      `Removed ${String(cleaned.removed)} temporary ${cleaned.removed === 1 ? "folder" : "folders"} left behind by earlier runs.\n`,
+    );
   }
   const sandbox = protect
     ? yield* openSandbox(network).pipe(
@@ -1530,15 +1666,12 @@ const openBench = Effect.fnUntraced(function* (
     yield* stdio.err(`${warning.value}\n`);
   }
   const snapshotFolder = yield* Effect.acquireRelease(
-    Effect.try({
-      try: () => temporaryFolder("plant-snapshot-"),
-      catch: (error) => new PlantError({ message: message(error) }),
-    }),
+    createTemporaryFolder("plant-snapshot-"),
     removeFolder,
   );
   const here = resolved(process.cwd());
   const bench: Bench = {
-    snapshot: path.join(snapshotFolder, "root"),
+    snapshot: path.join(snapshotFolder.path, "root"),
     cowState: { supported: true },
     sandbox,
     root,
@@ -1549,10 +1682,7 @@ const openBench = Effect.fnUntraced(function* (
   const leftOut = new Set(
     LEFT_OUT.filter((name) => !(keepGit && name === ".git")),
   );
-  yield* Effect.try({
-    try: () => copyTree(root, bench.snapshot, leftOut, root),
-    catch: (error) => new PlantError({ message: message(error) }),
-  });
+  yield* copyTree(root, bench.snapshot, leftOut, root);
   const missing = [bench.folder, ...needed].find(
     (file) =>
       !fs.existsSync(path.join(bench.snapshot, path.relative(root, file))),

@@ -1,16 +1,10 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { Effect, Option } from "effect";
-import {
-  deleteFolder,
-  isUnder,
-  message,
-  PlantError,
-  resolved,
-} from "./files.ts";
+import { isUnder, message, PlantError, resolved } from "./files.ts";
 import { systemCallFilter } from "./filter.ts";
 import { cutOff } from "./outside.ts";
+import { createTemporaryFolder, removeTemporaryFolder } from "./temporary.ts";
 
 // The folders of one run. Everything that the run may write is under `scratch`.
 export interface Place {
@@ -194,9 +188,6 @@ const SEATBELT = "/usr/bin/sandbox-exec";
 export const NO_SANDBOX = "--no-sandbox";
 const WITHOUT = `Pass ${NO_SANDBOX} to run without one. A planted error can then change your files and reach your other programs.`;
 
-export const temporaryFolder = (name: string) =>
-  fs.mkdtempSync(path.join(resolved(os.tmpdir()), name));
-
 // Makes the folders that the sandbox mounts or names.
 export const prepare = ({ beside, copy }: Place, overlay: boolean) => {
   for (const name of ["home", "tmp", "empty"]) {
@@ -234,77 +225,87 @@ export const withHandles = <A>(
 const TRY_TO_WRITE = '(: >"$0") 2>/dev/null; exit 0';
 
 // Why the sandbox can't be used here, or none when it runs a program and keeps it from writing outside.
-const refusal = (sandbox: Sandbox) => {
-  const scratch = temporaryFolder("plant-sandbox-");
+const refusal = Effect.fnUntraced(function* (sandbox: Sandbox) {
+  const scratchFolder = yield* Effect.acquireRelease(
+    createTemporaryFolder("plant-sandbox-"),
+    (folder) => removeTemporaryFolder(folder).pipe(Effect.ignore),
+  );
+  const scratch = scratchFolder.path;
   const outside = `${scratch}-outside`;
-  try {
-    const copy = path.join(scratch, "copy");
-    const snapshot = path.join(scratch, "snapshot");
-    fs.mkdirSync(snapshot);
-    const place: Place = {
-      scratch,
-      snapshot,
-      root: snapshot,
-      copy,
-      cwd: scratch,
-      beside: (name) => path.join(scratch, `copy.${name}`),
-    };
-    prepare(place, sandbox.overlay);
-    const command = sandbox.command(place, [
-      "/bin/sh",
-      "-c",
-      TRY_TO_WRITE,
-      outside,
-    ]);
-    const done = withHandles(sandbox, place, (handles) =>
-      Bun.spawnSync([...command], {
-        stdio: ["ignore", "ignore", "pipe", ...handles],
-      }),
-    );
-    if (done.exitCode !== 0) {
-      return Option.some(
-        `The sandbox doesn't start here: ${done.stderr?.toString().trim() ?? ""}`,
+  return yield* Effect.try({
+    try: () => {
+      const copy = path.join(scratch, "copy");
+      const snapshot = path.join(scratch, "snapshot");
+      fs.mkdirSync(snapshot);
+      const place: Place = {
+        scratch,
+        snapshot,
+        root: snapshot,
+        copy,
+        cwd: scratch,
+        beside: (name) => path.join(scratch, `copy.${name}`),
+      };
+      prepare(place, sandbox.overlay);
+      const command = sandbox.command(place, [
+        "/bin/sh",
+        "-c",
+        TRY_TO_WRITE,
+        outside,
+      ]);
+      const done = withHandles(sandbox, place, (handles) =>
+        Bun.spawnSync([...command], {
+          stdio: ["ignore", "ignore", "pipe", ...handles],
+        }),
       );
-    }
-    return fs.existsSync(outside)
-      ? Option.some(
-          "The sandbox starts here but doesn't hold: a program in it could write a file outside its folder.",
-        )
-      : Option.none();
-  } finally {
-    fs.rmSync(outside, { force: true });
-    deleteFolder(scratch);
-  }
-};
+      if (done.exitCode !== 0) {
+        return Option.some(
+          `The sandbox doesn't start here: ${done.stderr?.toString().trim() ?? ""}`,
+        );
+      }
+      return fs.existsSync(outside)
+        ? Option.some(
+            "The sandbox starts here but doesn't hold: a program in it could write a file outside its folder.",
+          )
+        : Option.none();
+    },
+    catch: (error) => new PlantError({ message: message(error) }),
+  }).pipe(
+    Effect.ensuring(
+      Effect.sync(() => {
+        fs.rmSync(outside, { force: true });
+      }),
+    ),
+  );
+}, Effect.scoped);
 
-const candidates = (network: boolean): ReadonlyArray<Sandbox> => {
+const candidates = Effect.fnUntraced(function* (
+  network: boolean,
+): Effect.fn.Return<ReadonlyArray<Sandbox>, PlantError> {
   if (process.platform === "darwin") {
     return [seatbelt(network)];
   }
   if (process.platform !== "linux") {
-    throw new Error(`The tool knows no sandbox for this system. ${WITHOUT}`);
+    return yield* new PlantError({
+      message: `The tool knows no sandbox for this system. ${WITHOUT}`,
+    });
   }
-  const program = Bun.which("bwrap");
+  const program = yield* Effect.sync(() => Bun.which("bwrap"));
   if (program === null) {
-    throw new Error(
-      `Each run needs the sandbox of bwrap, which isn't on your PATH. Install the package bubblewrap. ${WITHOUT}`,
-    );
+    return yield* new PlantError({
+      message: `Each run needs the sandbox of bwrap, which isn't on your PATH. Install the package bubblewrap. ${WITHOUT}`,
+    });
   }
   // Mounting an overlay needs bwrap 0.11 and a kernel that allows it.
   return [bwrap(program, network, true), bwrap(program, network, false)];
-};
+});
 
 // The sandbox of this system, once it has run a program here.
-export const openSandbox = (network: boolean) =>
-  Effect.try({
-    try: () => {
-      let reason = "";
-      for (const sandbox of candidates(network)) {
-        const refused = refusal(sandbox);
-        if (Option.isNone(refused)) return sandbox;
-        reason = refused.value;
-      }
-      throw new Error(`${reason}\n${WITHOUT}`);
-    },
-    catch: (error) => new PlantError({ message: message(error) }),
-  });
+export const openSandbox = Effect.fnUntraced(function* (network: boolean) {
+  let reason = "";
+  for (const sandbox of yield* candidates(network)) {
+    const refused = yield* refusal(sandbox);
+    if (Option.isNone(refused)) return sandbox;
+    reason = refused.value;
+  }
+  return yield* new PlantError({ message: `${reason}\n${WITHOUT}` });
+});

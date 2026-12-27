@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -6,6 +6,13 @@ import { Effect, Layer, Option, Schema } from "effect";
 import { groupMemory } from "../src/memory.ts";
 import { recordingStdio, splitLines } from "../src/stdio.ts";
 import { cloneSnapshot, estimate, Machine, main } from "../src/plant.ts";
+import {
+  cleanTemporaryFolders,
+  createTemporaryFolder,
+  LOCK_NAME,
+  markOf,
+  removeTemporaryFolder,
+} from "../src/temporary.ts";
 
 const REPO = path.resolve(import.meta.dirname, "..");
 const SCRIPT = path.join(REPO, "src/plant.ts");
@@ -864,6 +871,558 @@ describe("the folder and variables a test gets", () => {
           `The tool couldn't delete ${path.join(tmp, folder)}: `,
         );
       }
+    },
+  );
+
+  test("the next start removes folders that a SIGKILLed run left behind and says so in one line", async () => {
+    const tmp = path.join(base, "tmp");
+    const started = path.join(base, "started");
+    fs.mkdirSync(tmp);
+    const tmpEnv = { TMPDIR: tmp, TEMP: tmp, TMP: tmp };
+
+    // 1. Killed during the first copy.
+    const many = path.join(root, "many");
+    fs.mkdirSync(many);
+    for (let index = 0; index < 8000; index += 1) {
+      fs.writeFileSync(path.join(many, `${String(index)}.txt`), "x");
+    }
+    const copying = Bun.spawn([...toolOn([TRIPLED]), root], {
+      env: callerEnvironment(tmpEnv),
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    // Wait until the first copy has actually started writing files into the snapshot.
+    while (
+      copying.exitCode === null &&
+      !fs.readdirSync(tmp).some((name) => {
+        if (!name.startsWith("plant-snapshot-")) return false;
+        const copiedMany = path.join(tmp, name, "root/many");
+        return (
+          fs.existsSync(copiedMany) && fs.readdirSync(copiedMany).length > 0
+        );
+      })
+    ) {
+      await Bun.sleep(5);
+    }
+    expect(copying.exitCode).toBeNull();
+    copying.kill("SIGKILL");
+    await copying.exited;
+    expect(
+      fs.readdirSync(tmp).some((name) => name.startsWith("plant-snapshot-")),
+    ).toBe(true);
+    fs.rmSync(many, { recursive: true, force: true });
+
+    const afterCopyKill = plant([TRIPLED], [], { env: tmpEnv, flags: OUT });
+    expect(
+      [afterCopyKill.status, afterCopyKill.lines],
+      afterCopyKill.error,
+    ).toEqual(caught);
+    expect(afterCopyKill.error).toContain(
+      "Removed 1 temporary folder left behind by earlier runs.\n",
+    );
+    expect(fs.readdirSync(tmp)).toEqual([]);
+
+    // 2. Killed while a test runs, including a permissionless *.work subfolder.
+    fs.writeFileSync(path.join(root, "code/value.test.ts"), hanging(started));
+    const running = Bun.spawn(toolOn([TRIPLED]), {
+      env: callerEnvironment(tmpEnv),
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const pids = await startedPids(started);
+    running.kill("SIGKILL");
+    await running.exited;
+    for (const pid of pids) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // already exited
+      }
+      await ended(pid);
+    }
+    const leftRunning = fs.readdirSync(tmp);
+    const runFolder = leftRunning.find(
+      (name) =>
+        name.startsWith("plant-") && !name.startsWith("plant-snapshot-"),
+    );
+    expect(runFolder).toBeDefined();
+    expect(leftRunning.some((name) => name.startsWith("plant-snapshot-"))).toBe(
+      true,
+    );
+    if (process.platform !== "win32" && runFolder !== undefined) {
+      const workDir = path.join(tmp, runFolder, "code.work/work/nested");
+      fs.mkdirSync(workDir, { recursive: true });
+      fs.chmodSync(workDir, 0);
+      fs.chmodSync(path.dirname(workDir), 0);
+    }
+
+    fs.writeFileSync(path.join(root, "code/value.test.ts"), TEST);
+    const afterTestKill = plant([TRIPLED], [], { env: tmpEnv, flags: OUT });
+    expect(
+      [afterTestKill.status, afterTestKill.lines],
+      afterTestKill.error,
+    ).toEqual(caught);
+    expect(afterTestKill.error).toContain(
+      "Removed 2 temporary folders left behind by earlier runs.\n",
+    );
+    expect(fs.readdirSync(tmp)).toEqual([]);
+  });
+
+  test("cleanup keeps a live run's folders, unmarked folders, and symlinks", async () => {
+    const tmp = path.join(base, "tmp");
+    const started = path.join(base, "started");
+    fs.mkdirSync(tmp);
+    const tmpEnv = { TMPDIR: tmp, TEMP: tmp, TMP: tmp };
+
+    const unmarked = path.join(tmp, "plant-unmarked-123");
+    fs.mkdirSync(unmarked);
+    fs.writeFileSync(path.join(unmarked, "keep.txt"), "stay\n");
+
+    const wrongMark = path.join(tmp, "plant-wrong-mark");
+    fs.mkdirSync(wrongMark);
+    fs.writeFileSync(
+      path.join(wrongMark, ".planted-errors-lock"),
+      "not ours\n",
+    );
+    fs.writeFileSync(path.join(wrongMark, "keep.txt"), "stay\n");
+
+    // Each link leads to a mark that would fit, so that only the link itself keeps the folder.
+    const outside = path.join(base, "outside");
+    const linkFolder = path.join(tmp, "plant-symlink-dir");
+    const linkLockDir = path.join(tmp, "plant-symlink-lock");
+    if (process.platform !== "win32") {
+      fs.mkdirSync(outside);
+      fs.writeFileSync(path.join(outside, "keep.txt"), "stay\n");
+      fs.symlinkSync(outside, linkFolder);
+      fs.writeFileSync(path.join(outside, LOCK_NAME), markOf(linkFolder));
+
+      fs.mkdirSync(linkLockDir);
+      const outsideMark = path.join(base, "outside-mark");
+      fs.writeFileSync(outsideMark, markOf(linkLockDir));
+      fs.symlinkSync(outsideMark, path.join(linkLockDir, LOCK_NAME));
+      fs.writeFileSync(path.join(linkLockDir, "keep.txt"), "stay\n");
+    }
+
+    fs.writeFileSync(path.join(root, "code/value.test.ts"), hanging(started));
+    const live = Bun.spawn(toolOn([TRIPLED]), {
+      env: callerEnvironment(tmpEnv),
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const pids = await startedPids(started);
+    try {
+      const liveFolders = fs
+        .readdirSync(tmp)
+        .filter(
+          (name) =>
+            name.startsWith("plant-") &&
+            name !== "plant-unmarked-123" &&
+            name !== "plant-wrong-mark" &&
+            name !== "plant-symlink-dir" &&
+            name !== "plant-symlink-lock",
+        );
+      expect(liveFolders.length).toBeGreaterThanOrEqual(2);
+
+      // The live run already copied its snapshot, so a second run can run with normal TEST.
+      fs.writeFileSync(path.join(root, "code/value.test.ts"), TEST);
+      const second = plant([TRIPLED], [], { env: tmpEnv, flags: OUT });
+      expect([second.status, second.lines], second.error).toEqual(caught);
+      expect(second.error).not.toContain("Removed ");
+
+      for (const folder of liveFolders) {
+        expect(fs.existsSync(path.join(tmp, folder))).toBe(true);
+      }
+      expect(fs.existsSync(path.join(unmarked, "keep.txt"))).toBe(true);
+      expect(fs.existsSync(path.join(wrongMark, "keep.txt"))).toBe(true);
+      if (process.platform !== "win32") {
+        expect(fs.lstatSync(linkFolder).isSymbolicLink()).toBe(true);
+        expect(fs.existsSync(path.join(outside, "keep.txt"))).toBe(true);
+        expect(fs.existsSync(path.join(linkLockDir, "keep.txt"))).toBe(true);
+      }
+    } finally {
+      live.kill(process.platform === "win32" ? "SIGKILL" : "SIGINT");
+      await live.exited;
+      for (const pid of pids) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // already exited
+        }
+        await ended(pid);
+      }
+    }
+  });
+
+  unix(
+    "a run stopped with SIGTERM during a large copy ends soon and leaves nothing behind",
+    async () => {
+      const tmp = path.join(base, "tmp");
+      fs.mkdirSync(tmp);
+      const many = path.join(root, "many");
+      fs.mkdirSync(many);
+      for (let index = 0; index < 15000; index += 1) {
+        fs.writeFileSync(path.join(many, `${String(index)}.txt`), "x");
+      }
+      const tool = Bun.spawn([...toolOn([TRIPLED]), root], {
+        env: callerEnvironment({ TMPDIR: tmp }),
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      // Wait until copyTree is actively copying the large directory.
+      while (
+        tool.exitCode === null &&
+        !fs.readdirSync(tmp).some((name) => {
+          if (!name.startsWith("plant-snapshot-")) return false;
+          const copiedMany = path.join(tmp, name, "root/many");
+          return (
+            fs.existsSync(copiedMany) && fs.readdirSync(copiedMany).length > 0
+          );
+        })
+      ) {
+        await Bun.sleep(5);
+      }
+      expect(tool.exitCode).toBeNull();
+      const sentAt = performance.now();
+      tool.kill("SIGTERM");
+      expect(await tool.exited).toBe(143);
+      const elapsedMs = performance.now() - sentAt;
+      expect(elapsedMs).toBeLessThan(2000);
+      expect(fs.readdirSync(tmp)).toEqual([]);
+    },
+  );
+
+  unix(
+    "cleanup leaves a marked folder owned by another user alone and removes unlocked sandbox folders",
+    async () => {
+      const tmp = path.join(base, "tmp");
+      fs.mkdirSync(tmp);
+      const dead = await Effect.runPromise(
+        createTemporaryFolder("plant-sandbox-", tmp),
+      );
+      dead.close();
+      fs.chmodSync(path.join(dead.path, LOCK_NAME), 0o400);
+
+      const otherUid = (process.getuid?.() ?? 0) + 1;
+      const skipped = await Effect.runPromise(
+        cleanTemporaryFolders({ baseDir: tmp, currentUid: otherUid }),
+      );
+      expect(skipped).toEqual({ removed: 0, kept: [], failures: [] });
+      expect(fs.existsSync(dead.path)).toBe(true);
+
+      const clean = cleanTemporaryFolders({ baseDir: tmp });
+      const cleaned = await Effect.runPromise(clean);
+      expect(cleaned).toEqual({ removed: 1, kept: [], failures: [] });
+      expect(fs.readdirSync(tmp)).toEqual([]);
+
+      const again = await Effect.runPromise(clean);
+      expect(again).toEqual({ removed: 0, kept: [], failures: [] });
+    },
+  );
+
+  unix(
+    "a folder that a program still writes to keeps its mark, so that a later start deletes it",
+    async () => {
+      const tmp = path.join(base, "tmp");
+      fs.mkdirSync(tmp);
+      const folder = await Effect.runPromise(
+        createTemporaryFolder("plant-", tmp),
+      );
+      // Stands in for a write between the last deleted file and the folder itself.
+      const removing = spyOn(fs, "rmdirSync").mockImplementation(() => {
+        throw new Error("ENOTEMPTY");
+      });
+      try {
+        const removed = await Effect.runPromiseExit(
+          removeTemporaryFolder(folder),
+        );
+        expect(removed._tag).toBe("Failure");
+        expect(removing).toHaveBeenCalledTimes(1);
+      } finally {
+        removing.mockRestore();
+      }
+      expect(
+        await Effect.runPromise(cleanTemporaryFolders({ baseDir: tmp })),
+      ).toEqual({ removed: 1, kept: [], failures: [] });
+      expect(fs.readdirSync(tmp)).toEqual([]);
+    },
+  );
+
+  // A folder as a killed run leaves it, with a mark whose lock is free.
+  const leftover = async (tmp: string) => {
+    const dead = await Effect.runPromise(
+      createTemporaryFolder("plant-snapshot-", tmp),
+    );
+    dead.close();
+    fs.mkdirSync(path.join(dead.path, "root"));
+    return dead.path;
+  };
+
+  test("a start keeps the leftover folders that it uses, for good, and removes the others", async () => {
+    const tmp = path.join(base, "tmp");
+    fs.mkdirSync(tmp);
+    const env = callerEnvironment({ TMPDIR: tmp, TEMP: tmp, TMP: tmp });
+    const elsewhere = path.join(base, "elsewhere");
+    fs.mkdirSync(elsewhere);
+    const project = {
+      source: path.join(root, "code/value.ts"),
+      test: path.join(root, "code/value.test.ts"),
+      plants: writePlants([TRIPLED]),
+    };
+    const start = (
+      cwd: string,
+      { source, test: testFile, plants }: typeof project,
+      rest: ReadonlyArray<string> = [],
+      added: Record<string, string> = {},
+    ) => {
+      const done = Bun.spawnSync(
+        [
+          process.execPath,
+          "--no-env-file",
+          SCRIPT,
+          ...OUT,
+          source,
+          testFile,
+          plants,
+          ...rest,
+        ],
+        { cwd, env: { ...env, ...added }, stdout: "pipe", stderr: "pipe" },
+      );
+      return {
+        outcome: [done.exitCode, splitLines(done.stdout.toString())],
+        error: done.stderr.toString(),
+      };
+    };
+    const uses: ReadonlyArray<
+      readonly [string, (folder: string) => ReturnType<typeof start>]
+    > = [
+      [
+        "ROOT and the current folder",
+        (folder) => {
+          const inside = path.join(folder, "root");
+          fs.cpSync(root, inside, { recursive: true });
+          return start(
+            inside,
+            {
+              ...project,
+              source: "code/value.ts",
+              test: "code/value.test.ts",
+            },
+            [inside],
+          );
+        },
+      ],
+      [
+        "PLANTS_JSON",
+        (folder) => {
+          const plants = path.join(folder, "plants.json");
+          fs.copyFileSync(project.plants, plants);
+          return start(REPO, { ...project, plants });
+        },
+      ],
+      ["the current folder", (folder) => start(folder, project)],
+      [
+        "an argument of TEST",
+        (folder) =>
+          start(REPO, project, ["--", `--env-file=${path.join(folder, "x")}`]),
+      ],
+      [
+        "a variable",
+        (folder) => start(REPO, project, [], { NODE_PATH: folder }),
+      ],
+    ];
+    for (const [name, use] of uses) {
+      const used = await leftover(tmp);
+      const other = await leftover(tmp);
+      const run = use(used);
+      expect(fs.existsSync(path.join(used, "root")), name).toBe(true);
+      expect(run.outcome, `${name}: ${run.error}`).toEqual(caught);
+      expect(fs.existsSync(other), name).toBe(false);
+      expect(run.error).toContain(
+        "Removed 1 temporary folder left behind by earlier runs.\n",
+      );
+      expect(run.error).toContain(`The tool keeps ${used}, `);
+    }
+    expect(fs.readdirSync(tmp)).toHaveLength(uses.length);
+    const later = start(elsewhere, project);
+    expect(later.outcome, later.error).toEqual(caught);
+    expect(later.error).not.toContain("Removed ");
+    expect(fs.readdirSync(tmp)).toHaveLength(uses.length);
+  });
+
+  test("cleanup keeps a leftover folder that somebody copied, moved or put back", async () => {
+    const tmp = path.join(base, "tmp");
+    const other = path.join(base, "other-tmp");
+    fs.mkdirSync(tmp);
+    fs.mkdirSync(other);
+    const copy = (from: string, to: string) => {
+      fs.cpSync(from, to, { recursive: true });
+    };
+    const original = await leftover(tmp);
+    copy(original, path.join(tmp, "plant-saved"));
+    copy(original, path.join(other, path.basename(original)));
+    const moved = await leftover(tmp);
+    fs.renameSync(moved, path.join(tmp, "plant-moved"));
+    // A copy in the place of the original, which itself has moved on.
+    copy(path.join(tmp, "plant-moved"), moved);
+
+    expect(
+      await Effect.runPromise(cleanTemporaryFolders({ baseDir: tmp })),
+    ).toEqual({ removed: 1, kept: [], failures: [] });
+    expect(
+      await Effect.runPromise(cleanTemporaryFolders({ baseDir: other })),
+    ).toEqual({ removed: 0, kept: [], failures: [] });
+    expect(fs.readdirSync(tmp).toSorted()).toEqual(
+      ["plant-moved", "plant-saved", path.basename(moved)].toSorted(),
+    );
+    expect(fs.readdirSync(other)).toEqual([path.basename(original)]);
+  });
+
+  unix(
+    "a start keeps a leftover folder that a link leads through",
+    async () => {
+      const tmp = path.join(base, "tmp");
+      fs.mkdirSync(tmp);
+      // An interpreter in a leftover environment is a link to a program elsewhere.
+      const used = await leftover(tmp);
+      const python = path.join(used, "root/python");
+      fs.symlinkSync(process.execPath, python);
+      const shortcut = path.join(base, "shortcut");
+      fs.symlinkSync(path.join(used, "root"), shortcut);
+      // One outside the folder that this start cleans, because another start can clean that.
+      const far = await leftover(base);
+
+      expect(
+        await Effect.runPromise(
+          cleanTemporaryFolders({
+            baseDir: tmp,
+            used: [path.join(shortcut, "python"), path.join(far, "root")],
+          }),
+        ),
+      ).toEqual({ removed: 0, kept: [used, far], failures: [] });
+      expect(
+        await Effect.runPromise(cleanTemporaryFolders({ baseDir: tmp })),
+      ).toEqual({ removed: 0, kept: [], failures: [] });
+      expect(fs.existsSync(python)).toBe(true);
+    },
+  );
+
+  unix(
+    "a start keeps a read-only leftover folder that it uses and restores its permissions",
+    async () => {
+      const tmp = path.join(base, "tmp");
+      fs.mkdirSync(tmp);
+      const used = await leftover(tmp);
+      const inside = path.join(used, "root");
+      fs.cpSync(root, inside, { recursive: true });
+      fs.chmodSync(used, 0o500);
+      try {
+        const tmpEnv = { TMPDIR: tmp, TEMP: tmp, TMP: tmp };
+        const first = Bun.spawnSync(
+          [
+            process.execPath,
+            "--no-env-file",
+            SCRIPT,
+            ...OUT,
+            "code/value.ts",
+            "code/value.test.ts",
+            writePlants([TRIPLED]),
+            inside,
+          ],
+          {
+            cwd: inside,
+            env: callerEnvironment(tmpEnv),
+            stdout: "pipe",
+            stderr: "pipe",
+          },
+        );
+        expect(
+          [first.exitCode, splitLines(first.stdout.toString())],
+          first.stderr.toString(),
+        ).toEqual(caught);
+        expect(first.stderr.toString()).toContain(`The tool keeps ${used}, `);
+        expect(first.stderr.toString()).not.toContain(
+          "The tool couldn't delete",
+        );
+        expect(fs.lstatSync(used).mode & 0o777).toBe(0o500);
+
+        const second = plant([TRIPLED], [], { env: tmpEnv, flags: OUT });
+        expect([second.status, second.lines], second.error).toEqual(caught);
+        expect(second.error).not.toContain("Removed ");
+        expect(fs.existsSync(path.join(inside, "code/value.ts"))).toBe(true);
+      } finally {
+        if (fs.existsSync(used)) fs.chmodSync(used, 0o700);
+      }
+    },
+  );
+
+  unix(
+    "a start keeps a leftover folder behind a symlink chain or a dangling symlink",
+    async () => {
+      const tmp = path.join(base, "tmp");
+      fs.mkdirSync(tmp);
+      const chained = await leftover(tmp);
+      const python = path.join(chained, "root/python");
+      fs.symlinkSync(process.execPath, python);
+      const myPython = path.join(base, "my-python");
+      fs.symlinkSync(python, myPython);
+
+      const dangled = await leftover(tmp);
+      const outLink = path.join(base, "out");
+      fs.symlinkSync(path.join(dangled, "root/future-file.txt"), outLink);
+
+      const loopA = path.join(base, "loop-a");
+      const loopB = path.join(base, "loop-b");
+      fs.symlinkSync(loopB, loopA);
+      fs.symlinkSync(loopA, loopB);
+
+      const first = await Effect.runPromise(
+        cleanTemporaryFolders({
+          baseDir: tmp,
+          used: [myPython, outLink, loopA],
+        }),
+      );
+      expect(first.removed).toBe(0);
+      expect(first.kept.toSorted()).toEqual([chained, dangled].toSorted());
+      expect(first.failures).toEqual([]);
+      expect(
+        await Effect.runPromise(cleanTemporaryFolders({ baseDir: tmp })),
+      ).toEqual({ removed: 0, kept: [], failures: [] });
+      expect(fs.existsSync(python)).toBe(true);
+      expect(fs.existsSync(path.join(dangled, "root"))).toBe(true);
+    },
+  );
+
+  unix(
+    "a start stopped with SIGTERM while it cleans ends soon, and the next one finishes",
+    async () => {
+      const tmp = path.join(base, "tmp");
+      fs.mkdirSync(tmp);
+      const many = path.join(await leftover(tmp), "root/many");
+      fs.mkdirSync(many);
+      const total = 40000;
+      for (let index = 0; index < total; index += 1) {
+        fs.writeFileSync(path.join(many, `${String(index)}.txt`), "x");
+      }
+      const left = () =>
+        fs.existsSync(many) ? fs.readdirSync(many).length : 0;
+      const tool = Bun.spawn(toolOn([TRIPLED]), {
+        env: callerEnvironment({ TMPDIR: tmp }),
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      while (tool.exitCode === null && left() === total) {
+        await Bun.sleep(1);
+      }
+      tool.kill("SIGTERM");
+      expect(await tool.exited).toBe(143);
+      expect(left()).toBeGreaterThan(0);
+
+      const next = plant([TRIPLED], [], { env: { TMPDIR: tmp }, flags: OUT });
+      expect([next.status, next.lines], next.error).toEqual(caught);
+      expect(next.error).toContain(
+        "Removed 1 temporary folder left behind by earlier runs.\n",
+      );
+      expect(fs.readdirSync(tmp)).toEqual([]);
     },
   );
 });
@@ -2884,7 +3443,7 @@ describe("multi-file isolation and copy-on-write snapshots", () => {
     );
   });
 
-  test("cloneSnapshot produces independent copies for both CoW and full-copy fallback", () => {
+  test("cloneSnapshot produces independent copies for both CoW and full-copy fallback", async () => {
     const snap = path.join(base, "snap");
     fs.mkdirSync(path.join(snap, "sub"), { recursive: true });
     fs.writeFileSync(path.join(snap, "sub/dep.txt"), "original\n");
@@ -2892,10 +3451,7 @@ describe("multi-file isolation and copy-on-write snapshots", () => {
     for (const initialSupported of [true, false]) {
       const cowState = { supported: initialSupported };
       const dest = path.join(base, `clone-${String(initialSupported)}`);
-      const mode = cloneSnapshot(snap, dest, cowState);
-      if (!initialSupported) {
-        expect(mode).toBe("copy");
-      }
+      await Effect.runPromise(cloneSnapshot(snap, dest, cowState));
       fs.writeFileSync(path.join(dest, "sub/dep.txt"), "changed\n");
       expect(fs.readFileSync(path.join(snap, "sub/dep.txt"), "utf8")).toBe(
         "original\n",
@@ -2905,7 +3461,7 @@ describe("multi-file isolation and copy-on-write snapshots", () => {
 
   unix(
     "cloneSnapshot fallback and plant accept internal relative symlinks when TMPDIR traverses a symlink",
-    () => {
+    async () => {
       const realTmp = path.join(base, "real-tmp");
       const linkTmp = path.join(base, "link-tmp");
       fs.mkdirSync(realTmp, { recursive: true });
@@ -2921,8 +3477,9 @@ describe("multi-file isolation and copy-on-write snapshots", () => {
 
       const viaSymlinkSnap = path.join(linkTmp, "snap-sym");
       const dest = path.join(base, "dest-sym");
-      const mode = cloneSnapshot(viaSymlinkSnap, dest, { supported: false });
-      expect(mode).toBe("copy");
+      await Effect.runPromise(
+        cloneSnapshot(viaSymlinkSnap, dest, { supported: false }),
+      );
       expect(
         fs.lstatSync(path.join(dest, "code/alias.ts")).isSymbolicLink(),
       ).toBe(true);
