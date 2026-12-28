@@ -16,12 +16,20 @@ concurrency:
 jobs:
   verify:
     name: Verify
+    # GitHub compares these with what the shared workflow can ask for. Its job for a pull request can only read.
+    permissions:
+      actions: read
+      contents: write
+      issues: write
+      pull-requests: read
     uses: MaxFabian25/effect-config/.github/workflows/effect-verify.yml@64730f57cdea436ca025b1f003ba4330bddd61a3
     with:
       runs-on: ubuntu-latest
       timeout-minutes: 15
       combined-type-check: true
       run-doctor: false
+      # The job `main` reports, once the other jobs have passed too.
+      report: false
       run-actionlint: false
       test-command: bun run ci:sandbox && bun run build && bun run test
       pull-request-test-command: |
