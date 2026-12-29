@@ -12,3 +12,7 @@ A command-line tool that plants one mistake at a time in a copy of a source file
 - To release, merge the new version in `package.json` and wait until `tested` holds that commit. Then run `gh workflow run release.yml --ref tested`. The version is public only after the maintainer approves it under **Staged Packages** on npm. npm accepts the upload only while the package's settings there name `release.yml` of this repository as a trusted publisher. Leave `npm publish` off in that setting, because the approval depends on it.
 - The built file contains Effect and `@babel/parser`. When the bundled packages change, update `THIRD_PARTY_LICENSES.md`.
 - Read `node_modules/effect/AGENTS.md` before you edit Effect code.
+
+## Goal
+
+[GOALS.md](GOALS.md) says what success is for this project. Read it before you choose between two ways or propose new work.
