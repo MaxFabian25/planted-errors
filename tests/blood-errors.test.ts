@@ -37,6 +37,7 @@ describe("the errors for Blood code", () => {
     ["if a == b { c }", "if a != b { c }"],
     ["if !a { c }", "if a { c }"],
     ["if a && b { c }", "if !(a && b) { c }", "if a || b { c }"],
+    ["if a(b == c) { d }", "if !(a(b == c)) { d }", "if a(b != c) { d }"],
     // The name `v` holds only where the whole condition does.
     ["if x is .Some(v) && v { c }"],
     ["if x is .Quota { reset } { c }"],
@@ -60,6 +61,7 @@ describe("the errors for Blood code", () => {
     ["a comment", "// if a == b && !c"],
     ["text", 'let f = "a == b \\" && !c"'],
     ["code inside a text", 'let f = "a ${g("}") == b} c"'],
+    ["a block of code inside a text", 'let f = "${g({ a })} == b"'],
     ["raw text", 'let f = r#"a " == b"#'],
     ["a block of text", 'let f = """\n  a "" == b\n  """'],
     ["a character", "let f = ['!', '\\'', '\"', '&']"],
@@ -108,6 +110,11 @@ describe("the errors for Blood code", () => {
     );
     expect(marked("if a && !b { c }")).toBe(
       `if ${mark(0, `${mark(1, "a")} && ${mark(2, "!b")}`)} { c }`,
+    );
+    expect(marked("if a == B { c }")).toBe(`if ${mark(0, "a == B")} { c }`);
+    // A line that ends with an operator goes on in the next one.
+    expect(marked("let f = a +\nb == c")).toBe(
+      `let f = ${mark(0, "a +\nb == c")}`,
     );
     // Blood allows no code with effects there.
     expect(marked("match a { b if !c => 1 }")).toBeUndefined();

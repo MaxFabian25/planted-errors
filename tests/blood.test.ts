@@ -389,20 +389,21 @@ describe("errors that the tool chooses in Blood code", () => {
       expect(lines[2]).toStartWith("Score: 1 of 3 errors caught (33%)");
       expect(
         Object.fromEntries(
-          results.errors.map(({ kind, says, outcome }) => [
+          results.errors.map(({ kind, says, outcome, tests }) => [
             says.split("`")[1],
-            [kind, outcome],
+            [kind, outcome, tests.length === 1 ? tests[0] : tests.length],
           ]),
         ),
       ).toEqual({
-        "cents == 0": ["equality", "caught"],
-        "cents < 9 && is_member": ["logic", "missed"],
-        "cents % 2 != 0": ["equality", "not-reached"],
+        "cents == 0": ["equality", "caught", "shop.price.nothing is free"],
+        // Only the test that gets to the error runs.
+        "cents < 9 && is_member": [
+          "logic",
+          "missed",
+          "shop.price.a member pays 5 at most",
+        ],
+        "cents % 2 != 0": ["equality", "not-reached", 2],
       });
-      expect(results.errors[0]?.tests.toSorted()).toEqual([
-        "shop.price.a member pays 5 at most",
-        "shop.price.nothing is free",
-      ]);
       expect(results.files).toEqual({
         "apps/shop/src/price.blood": git(
           "rev-parse",

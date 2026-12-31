@@ -594,7 +594,11 @@ const bloodLine = Schema.decodeUnknownOption(
           name: Schema.String,
           // Null for a test that didn't run, because the compiler refused it or `--list` only names it.
           observation: Schema.NullOr(
-            Schema.Struct({ stop: Schema.String, detail: Schema.String }),
+            Schema.Struct({
+              stop: Schema.String,
+              detail: Schema.String,
+              stderr: Schema.String,
+            }),
           ),
         }),
       ),
@@ -649,7 +653,9 @@ const bloodReport = ({ output }: RunResult) => {
         : [],
     ),
     passed: found.choices.flatMap(({ name, observation }) =>
-      observation === null || BLOOD_FAILED.has(observation.stop) ? [] : [name],
+      observation === null || BLOOD_FAILED.has(observation.stop)
+        ? []
+        : [{ name, printed: observation.stderr }],
     ),
     refused: found.refusals,
   }));
@@ -677,6 +683,8 @@ const bloodFor = (
   root: string,
   sources: ReadonlyArray<string> = [],
   options: ReadonlyArray<string> = [],
+  // The tests to run, in place of all those that passed on the unchanged copy.
+  chosen: ReadonlyArray<string> = [],
 ): Runner => ({
   name: "Blood",
   folder: (test) =>
@@ -696,10 +704,12 @@ const bloodFor = (
     }
     if (sources.length === 0) return [program, "--json", "test", test];
     // Picking the tests takes most of the time, so only the first run does it.
-    const names = Option.match(unchanged, {
-      onNone: () => [],
-      onSome: bloodPassed,
-    });
+    const names = chosen[0]
+      ? chosen
+      : Option.match(unchanged, {
+          onNone: () => [],
+          onSome: (run) => bloodPassed(run).map(({ name }) => name),
+        });
     return [
       program,
       "--json",
@@ -2420,7 +2430,7 @@ const plantDiff = Effect.fnUntraced(function* (
     const benchesOf = (file: string) =>
       (testsOf.get(file) ?? []).flatMap((test) => measured.get(test) ?? []);
     // One run with a mark at each error shows which ones the tests get to.
-    const reachedInBlood = new Set<Generated>();
+    const reachedInBlood = new Map<Generated, Array<string>>();
     const unknown = new Set(
       inBlood.filter(
         ({ probe }) => probe === undefined || finder === undefined,
@@ -2453,9 +2463,16 @@ const plantDiff = Effect.fnUntraced(function* (
         );
         continue;
       }
-      for (const at of marksIn(marked.output)) {
-        const error = here[at];
-        if (error) reachedInBlood.add(error);
+      for (const { name, printed } of bloodPassed(marked)) {
+        for (const at of marksIn(printed)) {
+          const error = here[at];
+          if (error) {
+            reachedInBlood.set(error, [
+              ...(reachedInBlood.get(error) ?? []),
+              name,
+            ]);
+          }
+        }
       }
     }
     const isTried = (error: Generated) =>
@@ -2537,10 +2554,13 @@ const plantDiff = Effect.fnUntraced(function* (
       const isUnseen = isBlood(error.file) && finder && !isTried(error);
       for (const one of isUnseen ? [] : benchesOf(error.file)) {
         const seconds = yield* secondsLeft;
+        const names = reachedInBlood.get(error);
+        const from = bloodSources.get(one.test);
         const planted = yield* run(
           bench,
           one.test,
-          one.runner,
+          // A test that doesn't get to the error can't notice it.
+          names && from ? bloodFor(root, from, [], names) : one.runner,
           [
             {
               relPath: error.file,
@@ -2617,7 +2637,8 @@ const plantDiff = Effect.fnUntraced(function* (
       tests: (testsOf.get(error.file) ?? []).flatMap((test) => {
         const one = measured.get(test);
         return one && bloodSources.has(test)
-          ? bloodPassed(one.result)
+          ? (reachedInBlood.get(error) ??
+              bloodPassed(one.result).map(({ name }) => name))
           : [shown(test)];
       }),
     }));
