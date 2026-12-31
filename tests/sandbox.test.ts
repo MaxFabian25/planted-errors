@@ -564,6 +564,28 @@ describe("without a sandbox to run in", () => {
     ]);
   });
 
+  (overlays ? linux : test.skip)(
+    "a run starts again when a folder that bwrap covers goes away",
+    () => {
+      const PATH = path_();
+      // The first call tries the sandbox, and the third plants the error.
+      fs.writeFileSync(
+        path.join(PATH, "bwrap"),
+        `#!/bin/sh
+echo >>"${base}/calls"
+if [ "$(/usr/bin/wc -l <"${base}/calls")" = 3 ]; then
+  echo "bwrap: Can't find source path /home/me/a.lock: No such file or directory"
+  exit 1
+fi
+exec ${Bun.which("bwrap") ?? "bwrap"} "$@"
+`,
+        { mode: 0o755 },
+      );
+      const run = plant("", [], { PATH });
+      expect([run.status, run.lines], run.error).toEqual(CAUGHT);
+    },
+  );
+
   linux("a bwrap that can't mount an overlay runs on full copies", () => {
     const PATH = path_();
     fs.writeFileSync(

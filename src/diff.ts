@@ -1,12 +1,25 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { isFile, isUnder, resolved, slashes } from "./files.ts";
+import { Effect, Option, Schema } from "effect";
+import {
+  isFile,
+  isUnder,
+  message,
+  PlantError,
+  resolved,
+  slashes,
+} from "./files.ts";
 import { isScript, loaderOf } from "./generate.ts";
 
-const git = (root: string, ...args: ReadonlyArray<string>) => {
+const gitWith = (
+  input: Uint8Array | undefined,
+  root: string,
+  ...args: ReadonlyArray<string>
+) => {
   const done = Bun.spawnSync(
     ["git", "-c", "core.quotePath=false", "-C", root, ...args],
-    { stdout: "pipe", stderr: "pipe" },
+    { stdin: input ?? "ignore", stdout: "pipe", stderr: "pipe" },
   );
   if (done.exitCode !== 0) {
     throw new Error(
@@ -15,6 +28,9 @@ const git = (root: string, ...args: ReadonlyArray<string>) => {
   }
   return done.stdout.toString();
 };
+
+const git = (root: string, ...args: ReadonlyArray<string>) =>
+  gitWith(undefined, root, ...args);
 
 export const repositoryOf = (folder: string) =>
   git(folder, "rev-parse", "--show-toplevel").trim();
@@ -79,59 +95,163 @@ const binaryFiles = (numstat: string) => {
   });
 };
 
-// What the diff does to the files under ROOT, which have to be those of its newer side.
-export const readDiff = (root: string, range: string) => {
-  if (range === "" || range.startsWith("-")) {
-    throw new Error(`"${range}" names no commits`);
+const failure = (error: unknown) => new PlantError({ message: message(error) });
+const attempt = <A>(run: () => A) => Effect.try({ try: run, catch: failure });
+
+// The two ends of a range, as the IDs that its names lead to now. Every later call of Git gets these IDs, so a commit in
+// the meantime changes nothing. One commit alone has no newer end, because it is compared with the files.
+const endsOf = Effect.fnUntraced(function* (root: string, range: string) {
+  const found = yield* attempt(() => git(root, "rev-parse", range, "--"));
+  const ids = found.split("\n").filter((id) => id !== "" && id !== "--");
+  const [newer = ""] = ids;
+  if (ids.length === 1) return { older: newer, newer: undefined };
+  // The newer end comes first, and a `^` stands before the commit that the changes start from.
+  const older = ids.find((id) => id.startsWith("^"));
+  if (older === undefined) {
+    return yield* new PlantError({
+      message: `The two ends of ${range} have no commit in common`,
+    });
   }
-  const [, newer] = /\.\.\.?([^.].*)?$/.exec(range) ?? [];
-  const isRange = /\.\.\.?/.test(range);
+  return { older: older.slice(1), newer };
+});
+
+// What Git stores for a file: its bytes, or for a symlink the path that it leads to. None when it can't be read.
+export const contentOf = (file: string) =>
+  Effect.option(
+    Effect.try({
+      try: () =>
+        fs.lstatSync(file).isSymbolicLink()
+          ? Buffer.from(fs.readlinkSync(file))
+          : fs.readFileSync(file),
+      catch: failure,
+    }),
+  );
+
+// The ID that Git gives this content of a file. The one that Git expects saves a call of Git for each file that is as it
+// was committed. Git may change others before it stores them, such as their line ends.
+const idOf = (
+  root: string,
+  file: string,
+  content: Uint8Array,
+  expected: string,
+) =>
+  Effect.try({
+    try: () => {
+      const plain = createHash(expected.length === 40 ? "sha1" : "sha256")
+        .update(`blob ${String(content.length)}\0`)
+        .update(content)
+        .digest("hex");
+      return plain === expected
+        ? plain
+        : gitWith(
+            content,
+            root,
+            "hash-object",
+            "--stdin",
+            `--path=${file}`,
+          ).trim();
+    },
+    catch: failure,
+  });
+
+// The files of a diff with their newer mode and ID, from the output of `git diff --raw -z`.
+const changedFiles = (raw: string) => {
+  const parts = raw.split("\0");
+  const found: Array<{ file: string; mode: string; id: string }> = [];
+  for (let at = 0; at + 1 < parts.length; at += 2) {
+    const [, mode = "", , id = "", status = ""] = (parts[at] ?? "").split(" ");
+    if (/^[RC]/.test(status)) at += 1; // the older name comes first
+    found.push({ file: parts[at + 1] ?? "", mode, id });
+  }
+  return found;
+};
+
+// A changed code file as it was read once. Its errors, its copies and its ID all have to come from this content.
+export interface Code {
+  readonly content: Buffer;
+  readonly id: string;
+}
+
+// The files aren't those that the diff describes. Somebody may have changed or committed them since the tool began to
+// read, so reading again can help.
+export class Changed extends Schema.TaggedError<
+  Changed,
+  { readonly brand: unique symbol }
+>()("Changed", { message: Schema.String }) {}
+
+// What the diff does to the files under ROOT, which have to be those of its newer side.
+export const readDiff = Effect.fnUntraced(function* (
+  root: string,
+  range: string,
+) {
+  if (range === "" || range.startsWith("-")) {
+    return yield* new PlantError({ message: `"${range}" names no commits` });
+  }
+  const { older, newer } = yield* endsOf(root, range);
   const diff = (...options: ReadonlyArray<string>) =>
-    git(
-      root,
-      "diff",
-      "--no-color",
-      "--no-ext-diff",
-      "--no-textconv",
-      "--find-renames",
-      "--relative",
-      ...options,
-      range,
-      "--",
-      ".",
+    attempt(() =>
+      git(
+        root,
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--find-renames",
+        "--relative",
+        ...options,
+        older,
+        ...(newer === undefined ? [] : [newer]),
+        "--",
+        ".",
+      ),
     );
-  const files = changedLines(
+  const readLines = () =>
     diff(
       "--unified=0",
       "--inter-hunk-context=0",
       "--diff-filter=d",
       "--src-prefix=a/",
       "--dst-prefix=b/",
-    ),
-  );
-  const binary = binaryFiles(diff("--numstat", "-z", "--diff-filter=d"));
-  const deleted = diff("--name-only", "-z", "--diff-filter=D")
-    .split("\0")
-    .filter((file) => file !== "");
-  if (isRange && files.size > 0) {
-    const other = git(
-      root,
-      "diff",
-      "--name-only",
-      "--relative",
-      newer ?? "HEAD",
-      "--",
-      ...[...files.keys()].map((file) => `:(literal)${file}`),
-    ).trim();
-    if (other !== "") {
-      throw new Error(
-        `These files differ from ${newer ?? "HEAD"}, so its line numbers don't fit them: ${other.split("\n").join(", ")}. ` +
-          "Check that commit out, or name only the older commit to include what isn't committed yet",
-      );
+    );
+  const patch = yield* readLines();
+  const files = changedLines(patch);
+  const binary = binaryFiles(yield* diff("--numstat", "-z", "--diff-filter=d"));
+  const deleted: Array<string> = [];
+  const code = new Map<string, Code>();
+  const other: Array<string> = [];
+  for (const { file, mode, id } of changedFiles(
+    yield* diff("--raw", "-z", "--no-abbrev"),
+  )) {
+    if (mode === "000000") deleted.push(file);
+    // Git's line for a symlink is the path that it leads to, and for a submodule its commit. Neither is code.
+    if (!mode.startsWith("100")) files.delete(file);
+    if (!isScript(file) || !/^1[02]0/.test(mode)) continue;
+    const content = yield* contentOf(path.join(root, file));
+    if (Option.isNone(content)) {
+      other.push(file);
+      continue;
     }
+    const found = yield* idOf(root, file, content.value, id);
+    if (newer !== undefined && found !== id) other.push(file);
+    code.set(file, { content: content.value, id: found });
   }
-  return { files, binary, deleted };
-};
+  if (other.length > 0) {
+    return yield* new Changed({
+      message:
+        newer === undefined
+          ? `These files went away while the tool read them: ${other.join(", ")}`
+          : `These files differ from the newer end of ${range}, ${newer.slice(0, 12)}, so its line numbers don't fit them: ${other.join(", ")}. ` +
+            "Check that commit out, or name only the older commit to include what isn't committed yet",
+    });
+  }
+  // Here the lines come from the files themselves, which can change between two reads.
+  if (newer === undefined && (yield* readLines()) !== patch) {
+    return yield* new Changed({
+      message: "The files changed while the tool read them",
+    });
+  }
+  return { files, binary, deleted, code };
+});
 
 const TEST = /[._](?:test|spec)\.[cm]?[jt]sx?$/;
 const TEST_FOLDER =

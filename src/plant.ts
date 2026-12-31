@@ -14,9 +14,11 @@ import {
   Schedule,
   Schema,
 } from "effect";
+import type { Code } from "./diff.ts";
 import type { GroupMemory } from "./memory.ts";
 import {
   MOST_TESTS,
+  contentOf,
   readDiff,
   reasonToSkip,
   repositoryOf,
@@ -106,10 +108,13 @@ A test that compares a file's text or checksum catches every error there. Name a
 A test file that fails or takes too long on the unchanged copy is left out and named on stderr, unless you named it with
 --test. An error that the other tests don't catch is then UNCLEAR, because the one left out might catch it. It counts as not
 caught.
-RESULTS AS DATA. The file of --results holds {"possible": N, "errors": [...]}, with the errors in the order in
-which the tool picked them. Each has its file, line, kind (${KINDS.join(", ")}), says, tests and
+RESULTS AS DATA. The file of --results holds {"possible": N, "files": {...}, "errors": [...]}, with the errors in the order
+in which the tool picked them. Each has its file, line, kind (${KINDS.join(", ")}), says, tests and
 outcome: caught, not-asserted, missed, not-reached, unclear, broken, or not-tried when the time was up.
-The file doesn't say which version of the code was tested.
+\`files\` says which code was tested. It holds the path from ROOT of each JavaScript and TypeScript file that the diff changes
+and doesn't delete, with the ID that Git gives to the content that was tested. The results hold for a commit as long as
+\`git rev-parse COMMIT:FILE\` prints that ID for each of its changed files, also after a rebase. A file that isn't in \`files\`
+wasn't tested. When one of these files changes before the first run, the tool reads the diff again.
 The score never covers a deleted line. On stderr, the tool names the places where the diff only deletes code, the files that
 it can't read, and those that Git takes for binary.
 
@@ -1461,7 +1466,17 @@ const run = (
       cpuSeconds,
       peakBytes,
     } satisfies RunResult;
-  }).pipe(Effect.scoped);
+  }).pipe(
+    Effect.scoped,
+    // bwrap names each folder of the disk that it covers, and another program can delete one before bwrap gets there, such
+    // as a lock in the user's home. Then TEST never started.
+    Effect.repeat({
+      times: 4,
+      while: ({ output }) =>
+        bench.sandbox.overlay &&
+        output.startsWith("bwrap: Can't find source path"),
+    }),
+  );
 
 // Deletes a folder that the tool made, also when TEST left a read-only folder in it. One that can't be deleted is named
 // on stderr, and the run goes on.
@@ -1555,6 +1570,8 @@ class Halt extends Schema.TaggedError<
   message: Schema.String,
   // Whether the reason is only that TEST runs no test here.
   noTests: Schema.optionalKey(Schema.Boolean),
+  // Whether the code changed before the first run, so that starting again can help.
+  changed: Schema.optionalKey(Schema.Boolean),
 }) {}
 
 const attempt = <A>(run: () => A) =>
@@ -2080,6 +2097,7 @@ type Outcome =
 // Writes what became of each error, for a program that decides by it.
 const saveResults = Effect.fnUntraced(function* (
   { results }: Arguments,
+  code: ReadonlyMap<string, Code>,
   possible: number,
   picked: ReadonlyArray<Generated>,
   read: (error: Generated) => {
@@ -2088,6 +2106,9 @@ const saveResults = Effect.fnUntraced(function* (
   },
 ) {
   if (Option.isNone(results)) return;
+  const files = Object.fromEntries(
+    [...code].map(([file, { id }]) => [file, id]),
+  );
   const errors = picked.map((error) => ({
     file: error.file,
     line: error.line,
@@ -2098,7 +2119,7 @@ const saveResults = Effect.fnUntraced(function* (
   yield* attempt(() =>
     fs.writeFileSync(
       results.value,
-      `${JSON.stringify({ possible, errors }, null, 2)}\n`,
+      `${JSON.stringify({ possible, files, errors }, null, 2)}\n`,
     ),
   );
 });
@@ -2119,7 +2140,16 @@ const plantDiff = Effect.fnUntraced(function* (
     files: changed,
     binary,
     deleted,
-  } = yield* attempt(() => readDiff(root, range));
+    code,
+  } = yield* readDiff(root, range).pipe(
+    Effect.mapError(
+      (error) =>
+        new Halt({
+          message: error.message,
+          changed: Predicate.isTagged(error, "Changed"),
+        }),
+    ),
+  );
   const sources = new Map<string, string>();
   const leftOut = new Map<string, Array<string>>();
   const all: Array<Generated> = [];
@@ -2134,12 +2164,8 @@ const plantDiff = Effect.fnUntraced(function* (
     }
   }
   for (const [file, { lines, lost }] of changed) {
-    const full = path.join(root, file);
-    if (!isFile(full)) continue;
-    // Git's line for a symlink is the path that it leads to, and no code.
-    if (yield* attempt(() => fs.lstatSync(full).isSymbolicLink())) continue;
-    // What isn't text holds no code either, so its broken characters don't matter.
-    const source = fs.readFileSync(full, "utf8");
+    // What isn't text holds no code, so its broken characters don't matter.
+    const source = code.get(file)?.content.toString() ?? "";
     let reason = reasonToSkip(file, source);
     if (reason === undefined && lost.length > 0) {
       const at = unique(lost.map((line) => String(Math.max(1, line))));
@@ -2177,7 +2203,7 @@ const plantDiff = Effect.fnUntraced(function* (
   );
   const picked = pick(all, sources, options.limit);
   if (picked.length === 0) {
-    yield* saveResults(options, all.length, [], () => ({
+    yield* saveResults(options, code, all.length, [], () => ({
       outcome: "not-tried",
       tests: [],
     }));
@@ -2215,6 +2241,18 @@ const plantDiff = Effect.fnUntraced(function* (
   return yield* Effect.gen(function* () {
     const tests = unique([...testsOf.values()].flat());
     const bench = yield* openBench(options, program, root, tests);
+    const copied = new Map<string, Code>();
+    for (const [file, read] of code) {
+      const content = yield* contentOf(path.join(bench.snapshot, file));
+      if (Option.isNone(content)) continue; // in a folder that the copies leave out
+      if (!content.value.equals(read.content)) {
+        return yield* new Halt({
+          message: `${file} changed while the tool copied ${root}`,
+          changed: true,
+        });
+      }
+      copied.set(file, read);
+    }
     const measured = new Map<string, Measured>();
     const unusable = new Set<string>();
     for (const test of tests) {
@@ -2368,7 +2406,7 @@ const plantDiff = Effect.fnUntraced(function* (
     for (const one of failing) {
       yield* checkAgain(bench, one, options.seconds);
     }
-    yield* saveResults(options, all.length, picked, (error) => ({
+    yield* saveResults(options, copied, all.length, picked, (error) => ({
       outcome: outcomes.get(error) ?? "not-tried",
       tests: (testsOf.get(error.file) ?? []).map((test) => shown(test)),
     }));
@@ -2425,7 +2463,9 @@ export const main = Effect.fnUntraced(function* (
   const { range } = options.value;
   return yield* (
     Option.isSome(range)
-      ? plantDiff(options.value, program, range.value)
+      ? plantDiff(options.value, program, range.value).pipe(
+          Effect.retry({ times: 2, while: ({ changed }) => changed === true }),
+        )
       : plantListed(options.value, program)
   ).pipe(
     Effect.catchTag("Halt", (halt) =>
