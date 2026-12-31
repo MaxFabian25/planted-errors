@@ -36,14 +36,6 @@ const nameIn = (header: string) => {
   );
 };
 
-export const headOf = (root: string) => git(root, "rev-parse", "HEAD").trim();
-
-// The tracked files that differ from HEAD.
-export const uncommitted = (root: string): ReadonlyArray<string> =>
-  git(root, "diff", "--name-only", "-z", "--relative", "HEAD", "--", ".")
-    .split("\0")
-    .filter((file) => file !== "");
-
 const HUNK = /^@@ -\S+ \+(\d+)(?:,(\d+))? @@/;
 
 // What a diff does to a file that it keeps, with the line numbers of the newer side.

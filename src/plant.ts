@@ -16,8 +16,6 @@ import {
 } from "effect";
 import type { GroupMemory } from "./memory.ts";
 import {
-  headOf,
-  uncommitted,
   MOST_TESTS,
   readDiff,
   reasonToSkip,
@@ -71,8 +69,7 @@ Options, all before \`--\`:
   --limit=N          Plant at most N errors of the diff. The default is ${String(DEFAULT_LIMIT)}.
   --seconds=N        Stop planting errors of the diff after N seconds, also in the middle of a run, and leave out each test
                      file that takes more than a quarter of them. The errors come in the order in which they were picked.
-  --results=FILE     Write what became of each error of the diff to FILE as JSON. It names the commit that was tested, so
-                     every changed file that Git tracks has to be in a commit.
+  --results=FILE     Write what became of each error of the diff to FILE as JSON.
   --test=FILE        Use this test file for every file of the diff. Give it again for more files.
   --python=PROGRAM   Run a .py TEST with this interpreter. The default is ROOT/.venv's, or else python3 on your PATH.
   --network          Let the runs use the network.
@@ -109,9 +106,10 @@ A test that compares a file's text or checksum catches every error there. Name a
 A test file that fails or takes too long on the unchanged copy is left out and named on stderr, unless you named it with
 --test. An error that the other tests don't catch is then UNCLEAR, because the one left out might catch it. It counts as not
 caught.
-RESULTS AS DATA. The file of --results holds {"head": COMMIT, "possible": N, "errors": [...]}, with the errors in the order in
+RESULTS AS DATA. The file of --results holds {"possible": N, "errors": [...]}, with the errors in the order in
 which the tool picked them. Each has its file, line, kind (${KINDS.join(", ")}), says, tests and
 outcome: caught, not-asserted, missed, not-reached, unclear, broken, or not-tried when the time was up.
+The file doesn't say which version of the code was tested.
 The score never covers a deleted line. On stderr, the tool names the places where the diff only deletes code, the files that
 it can't read, and those that Git takes for binary.
 
@@ -2082,7 +2080,6 @@ type Outcome =
 // Writes what became of each error, for a program that decides by it.
 const saveResults = Effect.fnUntraced(function* (
   { results }: Arguments,
-  head: string,
   possible: number,
   picked: ReadonlyArray<Generated>,
   read: (error: Generated) => {
@@ -2101,7 +2098,7 @@ const saveResults = Effect.fnUntraced(function* (
   yield* attempt(() =>
     fs.writeFileSync(
       results.value,
-      `${JSON.stringify({ head, possible, errors }, null, 2)}\n`,
+      `${JSON.stringify({ possible, errors }, null, 2)}\n`,
     ),
   );
 });
@@ -2118,18 +2115,6 @@ const plantDiff = Effect.fnUntraced(function* (
     options.positional[0] ??
       (yield* attempt(() => repositoryOf(process.cwd()))),
   );
-  // Somebody can commit while the tests run, and the results are true only of what the copies hold.
-  const head = Option.isSome(options.results)
-    ? yield* attempt(() => headOf(root))
-    : "";
-  const open = Option.isSome(options.results)
-    ? yield* attempt(() => uncommitted(root))
-    : [];
-  if (open.length > 0) {
-    return yield* new Halt({
-      message: `the results name the commit that was tested, so commit these first: ${some(open)}`,
-    });
-  }
   const {
     files: changed,
     binary,
@@ -2192,7 +2177,7 @@ const plantDiff = Effect.fnUntraced(function* (
   );
   const picked = pick(all, sources, options.limit);
   if (picked.length === 0) {
-    yield* saveResults(options, head, all.length, [], () => ({
+    yield* saveResults(options, all.length, [], () => ({
       outcome: "not-tried",
       tests: [],
     }));
@@ -2274,9 +2259,12 @@ const plantDiff = Effect.fnUntraced(function* (
       `Planting ${String(picked.length)} of the ${String(all.length)} errors that the changed lines in ${files(sources.size)} can hold. That takes up to about ${fixed1(most)} s.\n`,
     );
     yield* sayUnreadMemory(
-      Math.max(
-        machine.floorSeconds,
-        ...[...measured.values()].map(({ limits }) => limits.seconds),
+      Math.min(
+        options.seconds,
+        Math.max(
+          machine.floorSeconds,
+          ...[...measured.values()].map(({ limits }) => limits.seconds),
+        ),
       ),
     );
 
@@ -2380,7 +2368,7 @@ const plantDiff = Effect.fnUntraced(function* (
     for (const one of failing) {
       yield* checkAgain(bench, one, options.seconds);
     }
-    yield* saveResults(options, head, all.length, picked, (error) => ({
+    yield* saveResults(options, all.length, picked, (error) => ({
       outcome: outcomes.get(error) ?? "not-tried",
       tests: (testsOf.get(error.file) ?? []).map((test) => shown(test)),
     }));

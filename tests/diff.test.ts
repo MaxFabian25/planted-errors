@@ -516,7 +516,6 @@ describe("a run on a diff", () => {
   const readResults = Schema.decodeUnknownSync(
     Schema.fromJsonString(
       Schema.Struct({
-        head: Schema.String,
         possible: Schema.Int,
         errors: Schema.Array(
           Schema.Struct({
@@ -568,7 +567,7 @@ describe("a run on a diff", () => {
     ]);
   });
 
-  test("the results name each error and the commit", () => {
+  test("the results name each error", () => {
     commit({
       "src/total.ts": TOTAL,
       "src/total.test.ts":
@@ -576,8 +575,6 @@ describe("a run on a diff", () => {
         'test("adds a fee", () => { expect([total(5), total(20)]).toEqual([7, 20]); });\n',
     });
     plant("--diff", "HEAD~1..HEAD", "--results=results.json");
-    const head = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: root });
-    expect(results().head).toBe(head.stdout.toString().trim());
     expect(results().errors).toContainEqual({
       file: "src/total.ts",
       line: 2,
@@ -645,40 +642,6 @@ describe("a run on a diff", () => {
       "not-tried",
     ]);
   }, 60_000);
-
-  test("the results name the commit that was tested, also when another comes meanwhile", () => {
-    commit({
-      "src/total.ts": TOTAL,
-      "src/total.test.ts":
-        'import { expect, test } from "bun:test";\nimport { total } from "./total.ts";\n' +
-        `Bun.spawnSync(["git", "-C", ${JSON.stringify(root)}, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "later"]);\n` +
-        'test("adds a fee", () => { expect([total(5), total(20)]).toEqual([7, 20]); });\n',
-    });
-    const headNow = () =>
-      Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: root })
-        .stdout.toString()
-        .trim();
-    const tested = headNow();
-    // Its test writes to the repository itself, which the sandbox forbids.
-    plant(
-      "--no-sandbox",
-      "--diff",
-      "HEAD~1..HEAD",
-      "--results=results.json",
-      "--limit=1",
-    );
-    expect(headNow()).not.toBe(tested);
-    expect(results().head).toBe(tested);
-  });
-
-  test("the results need every tracked change in a commit", () => {
-    commit({ "src/total.ts": TOTAL });
-    write({ "src/total.ts": `${TOTAL}// open\n` });
-    const run = plant("--diff", "HEAD~1..HEAD", "--results=results.json");
-    expect(run.status).toBe(2);
-    expect(run.error).toContain("commit these first: src/total.ts");
-    expect(fs.existsSync(path.join(root, "results.json"))).toBe(false);
-  });
 
   test("a named test that fails without an error stops the run, and so does a wrong range", () => {
     commit({
