@@ -209,6 +209,8 @@ export const errorsInBlood = (
     let here = at;
     while (here + 1 < tokens.length && textAt(here + 1) !== "=>") {
       const close = pairs.get(here + 1);
+      // The `if` of `[x for x in xs if a]` ends with its bracket.
+      if (close !== undefined && close <= here) break;
       if (
         textAt(here + 1) === "{" &&
         !(close !== undefined && /^(?:\{|&&|\|\||=>)$/.test(textAt(close + 1)))

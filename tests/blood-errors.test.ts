@@ -58,6 +58,12 @@ describe("the errors for Blood code", () => {
     ["if x is .Quota { .. } { c }", "if !(x is .Quota { .. }) { c }"],
     // A loop that never ends would only run into the time limit.
     ["while a && b != c { d }"],
+    // The bracket ends the condition of a comprehension.
+    ["let f = [x for x in y if a]", "let f = [x for x in y if !(a)]"],
+    [
+      "let f = [x for x in y if a(x) == b]",
+      "let f = [x for x in y if a(x) != b]",
+    ],
     // A closure without parameters.
     ["let f = || a"],
     ["let f = a <= b"],
