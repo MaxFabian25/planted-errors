@@ -2,9 +2,26 @@ import { parse } from "@babel/parser";
 import type * as Ast from "@babel/types";
 
 // One error that the tool chose itself: `text` takes the place of the source between `start` and `end`.
+export const KINDS = [
+  "arithmetic",
+  "boundary",
+  "condition",
+  "equality",
+  "fallback",
+  "literal",
+  "logic",
+  "loop",
+  "negation",
+  "return",
+  "statement",
+] as const;
+export type Kind = (typeof KINDS)[number];
+
 export interface Generated {
   readonly file: string;
   readonly line: number;
+  // Such as `condition` or `return`.
+  readonly kind: Kind;
   readonly start: number;
   readonly end: number;
   readonly text: string;
@@ -38,6 +55,14 @@ const SWAPS: Readonly<Record<string, string>> = {
   "||": "&&",
 };
 const EQUALITY = new Set(["===", "!==", "==", "!="]);
+const kindOf = (operator: string): Kind =>
+  EQUALITY.has(operator)
+    ? "equality"
+    : /^[<>]/.test(operator)
+      ? "boundary"
+      : operator === "&&" || operator === "||"
+        ? "logic"
+        : "arithmetic";
 
 const LONGEST = 70;
 const clip = (code: string) => {
@@ -182,7 +207,7 @@ export const errorsIn = (
     source.slice(node.start ?? 0, node.end ?? 0);
 
   const add = (
-    kind: string,
+    kind: Kind,
     node: Ast.Node,
     text: string,
     says: string,
@@ -201,6 +226,7 @@ export const errorsIn = (
     found.push({
       file,
       line,
+      kind,
       start,
       end: node.end ?? start,
       text,
@@ -226,7 +252,13 @@ export const errorsIn = (
       source.slice(node.start ?? 0, at) +
       swap +
       source.slice(at + node.operator.length, node.end ?? 0);
-    add("operator", node, planted, became(codeOf(node), planted), at);
+    add(
+      kindOf(node.operator),
+      node,
+      planted,
+      became(codeOf(node), planted),
+      at,
+    );
   };
 
   const condition = (test: Ast.Expression) => {
@@ -240,7 +272,7 @@ export const errorsIn = (
       add("return", value, "undefined", became(from, to), at.start);
     }
   };
-  const removed = (kind: string, node: Ast.Node) => {
+  const removed = (kind: Kind, node: Ast.Node) => {
     add(kind, node, "", `\`${clip(codeOf(node))}\` was removed`);
   };
 

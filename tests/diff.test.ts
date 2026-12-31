@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Schema } from "effect";
 import {
   changedLines,
   readDiff,
@@ -510,13 +511,144 @@ describe("a run on a diff", () => {
     },
   );
 
-  test("a test that fails without an error stops the run, and so does a wrong range", () => {
+  const FAILING =
+    'import { test } from "bun:test";\nimport "./total.ts";\ntest("fails", () => { throw new Error("no"); });\n';
+  const readResults = Schema.decodeUnknownSync(
+    Schema.fromJsonString(
+      Schema.Struct({
+        possible: Schema.Int,
+        errors: Schema.Array(
+          Schema.Struct({
+            file: Schema.String,
+            line: Schema.Int,
+            kind: Schema.String,
+            says: Schema.String,
+            tests: Schema.Array(Schema.String),
+            outcome: Schema.String,
+          }),
+        ),
+      }),
+    ),
+    { onExcessProperty: "error" },
+  );
+  const results = () =>
+    readResults(fs.readFileSync(path.join(root, "results.json"), "utf8"));
+
+  test("a test file that fails without an error is left out, and what only it might catch is unclear", () => {
+    commit({
+      "src/total.ts": TOTAL,
+      "src/total.test.ts": FAILING,
+      "src/other.test.ts":
+        'import { expect, test } from "bun:test";\nimport { total } from "./total.ts";\n' +
+        'test("adds a fee", () => { expect([total(5), total(20)]).toEqual([7, 20]); });\n',
+    });
+    const run = plant("--diff", "HEAD~1..HEAD", "--results=results.json");
+    expect([run.status, run.lines], run.error).toEqual([
+      1,
+      [
+        "UNCLEAR src/total.ts:2: `n < 10` became `n <= 10`",
+        "UNCLEAR src/total.ts:2: `10` became `11`",
+        "Score: 5 of 7 errors caught (71%)",
+        "  2 unclear, because a test file was left out",
+      ],
+    ]);
+    expect(run.error).toContain(
+      "src/total.test.ts is left out, because the unchanged copy fails",
+    );
+    expect(results()).toMatchObject({ possible: 7 });
+    expect(
+      results()
+        .errors.map(({ outcome }) => outcome)
+        .toSorted(),
+    ).toEqual([
+      ...Array.from({ length: 5 }, () => "caught"),
+      "unclear",
+      "unclear",
+    ]);
+  });
+
+  test("the results name each error", () => {
     commit({
       "src/total.ts": TOTAL,
       "src/total.test.ts":
-        'import { test } from "bun:test";\nimport "./total.ts";\ntest("fails", () => { throw new Error("no"); });\n',
+        'import { expect, test } from "bun:test";\nimport { total } from "./total.ts";\n' +
+        'test("adds a fee", () => { expect([total(5), total(20)]).toEqual([7, 20]); });\n',
     });
-    const failing = plant("--diff", "HEAD~1..HEAD");
+    plant("--diff", "HEAD~1..HEAD", "--results=results.json");
+    expect(results().errors).toContainEqual({
+      file: "src/total.ts",
+      line: 2,
+      kind: "boundary",
+      says: "`n < 10` became `n <= 10`",
+      tests: ["src/total.test.ts"],
+      outcome: "missed",
+    });
+    commit({ "README.md": "Other\n" });
+    const none = plant("--diff", "HEAD~1..HEAD", "--results=results.json");
+    expect(none.status).toBe(0);
+    expect(results()).toMatchObject({ possible: 0, errors: [] });
+  });
+
+  test("--seconds leaves out a slow test file, and tries nothing once they are over", () => {
+    commit({
+      "src/total.ts": TOTAL,
+      "src/total.test.ts":
+        'import { test } from "bun:test";\nimport "./total.ts";\n' +
+        'test("is slow", async () => { await Bun.sleep(4000); });\n',
+    });
+    const args = ["--diff", "HEAD~1..HEAD", "--results=results.json"];
+    const slow = plant(...args, "--seconds=8", "--limit=1");
+    expect(slow.error).toContain("src/total.test.ts is left out");
+    expect(results().errors[0]?.outcome).toBe("unclear");
+    const over = plant(...args, "--seconds=0.01");
+    expect([over.status, over.lines], over.error).toEqual([
+      1,
+      [
+        "No score: no error was tried",
+        "  7 more not tried, because the 0.01 s were over",
+      ],
+    ]);
+    expect(results().errors[6]?.outcome).toBe("not-tried");
+  });
+
+  test("--seconds also ends an endless loop that an error starts, and gives it no verdict", () => {
+    commit({
+      "src/count.ts":
+        "export const count = () => {\n  let at = 0;\n  const step = () => { at += 1; };\n  while (at < 3) {\n    step();\n  }\n  return at;\n};\n",
+      "src/count.test.ts":
+        'import { expect, test } from "bun:test";\nimport { count } from "./count.ts";\n' +
+        'test("counts", () => { expect(count()).toBe(3); });\n',
+    });
+    commit({
+      "src/count.ts":
+        "export const count = () => {\n  let at = 0;\n  const step = () => { at += 1; };\n  while (at < 3) {\n    step(); // once\n  }\n  return at;\n};\n",
+    });
+    const began = performance.now();
+    const run = plant(
+      "--diff",
+      "HEAD~1..HEAD",
+      "--seconds=6",
+      "--results=results.json",
+    );
+    expect(performance.now() - began).toBeLessThan(40_000);
+    expect([run.status, run.lines], run.error).toEqual([
+      1,
+      [
+        "No score: no error was tried",
+        "  1 more not tried, because the 6 s were over",
+      ],
+    ]);
+    expect(results().errors.map(({ outcome }) => outcome)).toEqual([
+      "not-tried",
+    ]);
+  }, 60_000);
+
+  test("a named test that fails without an error stops the run, and so does a wrong range", () => {
+    commit({
+      "src/total.ts": TOTAL,
+      "src/total.test.ts": FAILING,
+    });
+    const failing = plant("--diff", "HEAD~1..HEAD", "--test=src/total.test.ts");
     expect([failing.status, failing.lines]).toEqual([2, []]);
     expect(failing.error).toContain("the unchanged copy fails");
     const unknown = plant("--diff", "nowhere..HEAD");
@@ -528,6 +660,8 @@ describe("a run on a diff", () => {
     for (const args of [
       ["--diff"],
       ["--diff", "HEAD", "--limit=0"],
+      ["--diff", "HEAD", "--seconds=soon"],
+      ["a.ts", "a.test.ts", "plants.json", "--results=x.json"],
       ["--diff", "HEAD", "--lint-control=RULE"],
       ["--diff", "HEAD", "one", "two"],
       ["--diff=HEAD", "--diff=HEAD~1"],
