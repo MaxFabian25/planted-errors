@@ -8,12 +8,13 @@ import {
   markedSources,
   marksIn,
 } from "../src/blood.ts";
+import { Effect, Result } from "effect";
 import { pick, plantedText } from "../src/generate.ts";
 
 const every = (source: string) =>
   new Set(source.split("\n").map((_, index) => index + 1));
-const errors = (source: string) =>
-  errorsInBlood("a.blood", source, every(source));
+const errors = (source: string, lines = every(source)) =>
+  Result.getOrThrow(errorsInBlood("a.blood", source, lines));
 
 // What each error makes of the code, sorted.
 const planted = (source: string) =>
@@ -76,9 +77,7 @@ describe("the errors for Blood code", () => {
 
   test("a changed line has errors, and the others have none", () => {
     const source = "let a = b == c\nlet d = e == f\n";
-    expect(
-      errorsInBlood("a.blood", source, new Set([2])).map(({ line }) => line),
-    ).toEqual([2]);
+    expect(errors(source, new Set([2])).map(({ line }) => line)).toEqual([2]);
   });
 
   test("a long condition is shown around the place that changed", () => {
@@ -166,7 +165,7 @@ describe("what Blood loads for a file", () => {
     ["other/a.blood", undefined],
   ] as const) {
     test(`${file} belongs to ${manifest ?? "nothing"}`, () => {
-      expect(bloodManifest(root, path.join(root, file))).toBe(
+      expect(Effect.runSync(bloodManifest(root, path.join(root, file)))).toBe(
         manifest && path.join(root, manifest),
       );
     });

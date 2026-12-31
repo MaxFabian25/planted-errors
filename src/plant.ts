@@ -14,7 +14,14 @@ import {
   Schedule,
   Schema,
 } from "effect";
-import { bloodManifest, isBlood, markedSources, marksIn } from "./blood.ts";
+import type { Unreadable } from "./blood.ts";
+import {
+  bloodManifest,
+  errorsInBlood,
+  isBlood,
+  markedSources,
+  marksIn,
+} from "./blood.ts";
 import type { Code } from "./diff.ts";
 import type { GroupMemory } from "./memory.ts";
 import {
@@ -248,7 +255,7 @@ interface Runner {
     readonly unchanged: Option.Option<RunResult>;
   }) => ReadonlyArray<string>;
   // The folder that TEST runs in, where that isn't the one you are in.
-  readonly folder?: (test: string) => string | undefined;
+  readonly folder?: string;
   // Variables for the run. `store` is a folder for what a compiler keeps. The unchanged copy's run fills it, and each later
   // run gets a copy of it.
   readonly variables?: (store: string) => Readonly<Record<string, string>>;
@@ -668,34 +675,30 @@ const bloodPassed = (run: RunResult) =>
     onSome: ({ passed }) => passed,
   });
 
-// Blood keeps the packages that it fetched in the user's own folder, and the sandbox has another HOME.
-const bloodPackages = () => {
-  const home = Bun.env["HOME"] ?? os.homedir();
-  const cache = Bun.env["XDG_CACHE_HOME"] ?? path.join(home, ".cache");
-  const folder =
-    Bun.env["BLOOD_PKG_CACHE"] ?? path.join(cache, "blood/v1/pkgs");
-  return fs.existsSync(folder) ? { BLOOD_PKG_CACHE: folder } : {};
+// Where Blood keeps the packages that it fetched for the user. The sandbox has another HOME.
+const bloodPackages = (environment: Machine["Service"]["environment"]) => {
+  const home = environment["HOME"] ?? environment["USERPROFILE"] ?? "";
+  const cache = environment["XDG_CACHE_HOME"] ?? path.join(home, ".cache");
+  return environment["BLOOD_PKG_CACHE"] ?? path.resolve(cache, "blood/v1/pkgs");
 };
 
-// Blood files, run by the user's own Blood. With `sources`, TEST is only the file that describes their package, and Blood
-// picks the tests that stand beside each source or call it.
+// Blood files, run by the user's own Blood in `folder`. With `sources`, TEST is only the file that describes their
+// package, and Blood picks the tests that stand beside each source or call it.
 const bloodFor = (
-  root: string,
+  folder: string,
+  packages: string,
   sources: ReadonlyArray<string> = [],
   options: ReadonlyArray<string> = [],
   // The tests to run, in place of all those that passed on the unchanged copy.
   chosen: ReadonlyArray<string> = [],
 ): Runner => ({
   name: "Blood",
-  folder: (test) =>
-    path.dirname(
-      sources.length > 0 ? test : (bloodManifest(root, test) ?? test),
-    ),
+  folder,
   variables: (store) => ({
     BLOOD_DB: path.join(store, "db"),
     // The compiled objects. Without them each run would compile them all again.
     BLOOD_CACHE_DIR: path.join(store, "cache"),
-    ...bloodPackages(),
+    BLOOD_PKG_CACHE: packages,
   }),
   command: ({ test, unchanged }) => {
     const program = Bun.which("blood");
@@ -855,9 +858,6 @@ const runnerOf = (
 ): Option.Option<Runner> => {
   if (test.endsWith(".py")) {
     return Option.some(pythonFor(interpreter, root));
-  }
-  if (test.endsWith(".blood")) {
-    return Option.some(bloodFor(root));
   }
   const imports = importsOf(test);
   if (
@@ -1406,7 +1406,7 @@ const run = (
 ) =>
   Effect.gen(function* () {
     const { snapshot, sandbox, root, copyName, testArguments } = bench;
-    const folder = runner.folder?.(test) ?? bench.folder;
+    const folder = runner.folder ?? bench.folder;
     const machine = yield* Machine;
     const scratchFolder = yield* Effect.acquireRelease(
       createTemporaryFolder("plant-"),
@@ -1707,6 +1707,11 @@ const chooseRunner = Effect.fnUntraced(function* (
   root: string,
   test: string,
 ) {
+  if (isBlood(test)) {
+    const about = (yield* bloodManifest(root, test)) ?? test;
+    const { environment } = yield* Machine;
+    return bloodFor(path.dirname(about), bloodPackages(environment));
+  }
   const found = yield* attempt(() => runnerOf(test, root, interpreter));
   if (Option.isNone(found)) {
     return yield* new Halt({
@@ -2276,9 +2281,13 @@ const plantDiff = Effect.fnUntraced(function* (
     }
     if (lines.size === 0) continue;
     if (reason === undefined) {
-      const found = yield* Effect.result(
-        attempt(() => errorsIn(file, source, lines)),
-      );
+      const errors: Effect.Effect<
+        ReadonlyArray<Generated>,
+        Halt | Unreadable
+      > = isBlood(file)
+        ? Effect.fromResult(errorsInBlood(file, source, lines))
+        : attempt(() => errorsIn(file, source, lines));
+      const found = yield* Effect.result(errors);
       if (Result.isSuccess(found)) {
         all.push(...found.success);
         sources.set(file, source);
@@ -2333,12 +2342,13 @@ const plantDiff = Effect.fnUntraced(function* (
         ? () => ({ tests: [], others: 0 })
         : yield* attempt(() => testFinder(root, new Set(changed.keys())));
   const testsOf = new Map<string, ReadonlyArray<string>>();
+  const packages = bloodPackages((yield* Machine).environment);
   // Blood finds the tests itself. One run does that for all the files of a package.
   const bloodSources = new Map<string, Array<string>>();
   for (const file of pickedFiles) {
     if (isBlood(file) && finder) {
       const full = path.join(root, file);
-      const about = bloodManifest(root, full);
+      const about = yield* bloodManifest(root, full);
       if (about === undefined) {
         testsOf.set(file, []);
         yield* stdio.err(`${file} belongs to no Blood package in ${root}\n`);
@@ -2385,7 +2395,7 @@ const plantDiff = Effect.fnUntraced(function* (
     for (const test of tests) {
       const from = bloodSources.get(test);
       const runner = from
-        ? bloodFor(root, from)
+        ? bloodFor(path.dirname(test), packages, from)
         : yield* chooseRunner(options, root, test);
       const found = yield* Effect.result(
         measure(
@@ -2445,7 +2455,7 @@ const plantDiff = Effect.fnUntraced(function* (
       const marked = yield* run(
         bench,
         test,
-        bloodFor(root, from, ["--show-output"]),
+        bloodFor(path.dirname(test), packages, from, ["--show-output"]),
         [...markedSources(sources, here)].map(([file, text]) => ({
           relPath: file,
           text: () => text,
@@ -2489,7 +2499,7 @@ const plantDiff = Effect.fnUntraced(function* (
       ),
     ];
     const picked =
-      finder === undefined
+      finder === undefined || inBlood.length === 0
         ? firstPicked
         : [
             ...inPickingOrder([
@@ -2560,7 +2570,9 @@ const plantDiff = Effect.fnUntraced(function* (
           bench,
           one.test,
           // A test that doesn't get to the error can't notice it.
-          names && from ? bloodFor(root, from, [], names) : one.runner,
+          names && from
+            ? bloodFor(path.dirname(one.test), packages, from, [], names)
+            : one.runner,
           [
             {
               relPath: error.file,
@@ -2652,7 +2664,7 @@ const plantDiff = Effect.fnUntraced(function* (
         ? `${String(unreached)} not reached, because no test ran the line`
         : "",
       unclear > 0
-        ? `${String(unclear)} unclear, because a test was left out or nothing shows whether one ran the line`
+        ? `${String(unclear)} unclear, because ${unknown.size > 0 ? "a test was left out or nothing shows whether one ran the line" : "a test file was left out"}`
         : "",
       left > 0
         ? `${String(left)} more not tried, because the ${String(options.seconds)} s were over`

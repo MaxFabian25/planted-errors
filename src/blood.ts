@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { Effect, Option, Result, Schema } from "effect";
 import { isFile, isUnder } from "./files.ts";
 import type { Generated, Kind } from "./generate.ts";
 
@@ -9,19 +10,26 @@ const MANIFEST = /(?:^|\/)(?:package|workspace)\.blood$/;
 export const isBloodCode = (file: string) =>
   isBlood(file) && !MANIFEST.test(file);
 
+export class Unreadable extends Schema.TaggedError<
+  Unreadable,
+  { readonly brand: unique symbol }
+>()("Unreadable", { message: Schema.String }) {}
+
 interface Token {
   readonly text: string;
   readonly start: number;
   readonly end: number;
   readonly opensLine: boolean;
+  // A string that goes on to the end of the file.
+  readonly isOpen: boolean;
 }
 
-// Where the string that starts at `at` ends. Its `${...}` can hold strings of its own.
-const endOfString = (source: string, at: number): number => {
+// Where the string that starts at `at` ends, or none when it has no end. Its `${...}` can hold strings of its own.
+const endOfString = (source: string, at: number): number | undefined => {
   const raw = /^b?r(#*)"/.exec(source.slice(at, at + 20));
   if (raw) {
     const close = source.indexOf(`"${raw[1] ?? ""}`, at + raw[0].length);
-    if (close === -1) throw new Error("a string has no end");
+    if (close === -1) return undefined;
     return close + 1 + (raw[1] ?? "").length;
   }
   const open = source.indexOf('"', at);
@@ -35,14 +43,14 @@ const endOfString = (source: string, at: number): number => {
       here += 2;
       while (depth > 0) {
         const [token] = nextToken(source, here);
-        if (token === undefined) throw new Error("a string has no end");
+        if (token === undefined) return undefined;
         if (token.text === "{") depth += 1;
         if (token.text === "}") depth -= 1;
         here = token.end;
       }
     } else here += 1;
   }
-  throw new Error("a string has no end");
+  return undefined;
 };
 
 const BLANK = /(?:\s|\/\/[^\n]*)*/y;
@@ -63,7 +71,11 @@ const nextToken = (source: string, from: number): [Token?] => {
       ? start + (matchAt(PLAIN, source, start) ?? " ").length
       : endOfString(source, start);
   const opensLine = start === 0 || blank.includes("\n");
-  return [{ text: source.slice(start, end), start, end, opensLine }];
+  const isOpen = end === undefined;
+  const last = end ?? source.length;
+  return [
+    { text: source.slice(start, last), start, end: last, opensLine, isOpen },
+  ];
 };
 
 const tokensOf = (source: string) => {
@@ -81,23 +93,22 @@ const CLOSES: Readonly<Record<string, string>> = {
   "[": "]",
   "{": "}",
 };
-// The other end of each bracket, by the place of its token.
+// The other end of each bracket, by the place of its token, or none when they don't match.
 const pairsOf = (tokens: ReadonlyArray<Token>) => {
   const pairs = new Map<number, number>();
   const open: Array<number> = [];
-  tokens.forEach(({ text }, at) => {
+  for (const [at, { text }] of tokens.entries()) {
     if (text in CLOSES) open.push(at);
     else if (text === ")" || text === "]" || text === "}") {
       const from = open.pop();
       if (from === undefined || CLOSES[tokens[from]?.text ?? ""] !== text) {
-        throw new Error("the brackets don't match");
+        return undefined;
       }
       pairs.set(from, at);
       pairs.set(at, from);
     }
-  });
-  if (open.length > 0) throw new Error("the brackets don't match");
-  return pairs;
+  }
+  return open.length > 0 ? undefined : pairs;
 };
 
 const EQUALITY = new Set(["==", "!="]);
@@ -136,15 +147,21 @@ const around = (left: string, operator: string, right: string) => {
 const became = (from: string, to: string) =>
   `\`${clip(from)}\` became \`${clip(to)}\``;
 
-// Every error that the tool knows for the changed lines of a Blood file. Throws when the code can't be read. It knows the
+// Every error that the tool knows for the changed lines of a Blood file. It knows the
 // kinds that turn a decision round, because errors of other kinds rarely showed a gap in the tests of real changes.
 export const errorsInBlood = (
   file: string,
   source: string,
   lines: ReadonlySet<number>,
-): ReadonlyArray<Generated> => {
+): Result.Result<ReadonlyArray<Generated>, Unreadable> => {
   const tokens = tokensOf(source);
+  if (tokens.at(-1)?.isOpen === true) {
+    return Result.fail(new Unreadable({ message: "a string has no end" }));
+  }
   const pairs = pairsOf(tokens);
+  if (pairs === undefined) {
+    return Result.fail(new Unreadable({ message: "the brackets don't match" }));
+  }
   const textAt = (at: number) => tokens[at]?.text ?? "";
   const code = (from: number, to: number) =>
     source.slice(tokens[from]?.start, tokens[to]?.end);
@@ -365,7 +382,7 @@ export const errorsInBlood = (
       );
     }
   }
-  return found;
+  return Result.succeed(found);
 };
 
 const MARK = "planted-error:";
@@ -411,7 +428,10 @@ export const marksIn = (output: string) =>
 
 // The file that describes what Blood loads for a file of code: the workspace that has its package as a member, or else that
 // package. None when the file belongs to no package under ROOT.
-export const bloodManifest = (root: string, file: string) => {
+export const bloodManifest = Effect.fnUntraced(function* (
+  root: string,
+  file: string,
+) {
   let own: string | undefined;
   for (
     let folder = path.dirname(file);
@@ -424,9 +444,14 @@ export const bloodManifest = (root: string, file: string) => {
     if (own !== undefined) {
       const workspace = path.join(folder, "workspace.blood");
       const member = path.relative(folder, own).split(path.sep).join("/");
+      const members = yield* Effect.option(
+        Effect.try({
+          try: () => fs.readFileSync(workspace, "utf8"),
+          catch: () => new Unreadable({ message: `${workspace} is no file` }),
+        }),
+      );
       if (
-        isFile(workspace) &&
-        fs.readFileSync(workspace, "utf8").includes(`"${member || "."}"`)
+        Option.exists(members, (text) => text.includes(`"${member || "."}"`))
       ) {
         return workspace;
       }
@@ -434,4 +459,4 @@ export const bloodManifest = (root: string, file: string) => {
     if (folder === path.dirname(folder)) break;
   }
   return own && path.join(own, "package.blood");
-};
+});

@@ -1,6 +1,6 @@
 import { parse } from "@babel/parser";
 import type * as Ast from "@babel/types";
-import { errorsInBlood, isBlood, isBloodCode } from "./blood.ts";
+import { isBlood, isBloodCode } from "./blood.ts";
 
 // One error that the tool chose itself: `text` takes the place of the source between `start` and `end`.
 export const KINDS = [
@@ -190,13 +190,12 @@ export const plantedText = (
   return source.slice(0, start) + marked + source.slice(end);
 };
 
-// Every error that the tool knows for the lines of a file. Throws when the file's code can't be read.
+// Every error that the tool knows for the lines of a JavaScript or TypeScript file. Throws when the file's code can't be read.
 export const errorsIn = (
   file: string,
   source: string,
   lines: ReadonlySet<number>,
 ): ReadonlyArray<Generated> => {
-  if (isBlood(file)) return errorsInBlood(file, source, lines);
   const { program } = parse(source, {
     sourceType: "unambiguous",
     allowReturnOutsideFunction: true,
