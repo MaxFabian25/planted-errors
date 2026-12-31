@@ -1733,7 +1733,7 @@ const measure = Effect.fnUntraced(function* (
   test: string,
   runner: Runner,
   mayBeSilent = false,
-  mostSeconds = Infinity,
+  mostSeconds: number = Infinity,
 ) {
   const stdio = yield* Stdio;
   const machine = yield* Machine;

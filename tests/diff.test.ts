@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Schema } from "effect";
 import {
   changedLines,
   readDiff,
@@ -512,8 +513,27 @@ describe("a run on a diff", () => {
 
   const FAILING =
     'import { test } from "bun:test";\nimport "./total.ts";\ntest("fails", () => { throw new Error("no"); });\n';
+  const readResults = Schema.decodeUnknownSync(
+    Schema.fromJsonString(
+      Schema.Struct({
+        head: Schema.String,
+        possible: Schema.Int,
+        errors: Schema.Array(
+          Schema.Struct({
+            file: Schema.String,
+            line: Schema.Int,
+            kind: Schema.String,
+            says: Schema.String,
+            tests: Schema.Array(Schema.String),
+            outcome: Schema.String,
+          }),
+        ),
+      }),
+    ),
+    { onExcessProperty: "error" },
+  );
   const results = () =>
-    JSON.parse(fs.readFileSync(path.join(root, "results.json"), "utf8"));
+    readResults(fs.readFileSync(path.join(root, "results.json"), "utf8"));
 
   test("a test file that fails without an error is left out, and what only it might catch is unclear", () => {
     commit({
@@ -539,9 +559,13 @@ describe("a run on a diff", () => {
     expect(results()).toMatchObject({ possible: 7 });
     expect(
       results()
-        .errors.map(({ outcome }: { outcome: string }) => outcome)
-        .sort(),
-    ).toEqual([...Array(5).fill("caught"), "unclear", "unclear"]);
+        .errors.map(({ outcome }) => outcome)
+        .toSorted(),
+    ).toEqual([
+      ...Array.from({ length: 5 }, () => "caught"),
+      "unclear",
+      "unclear",
+    ]);
   });
 
   test("the results name each error and the commit", () => {
@@ -578,7 +602,7 @@ describe("a run on a diff", () => {
     const args = ["--diff", "HEAD~1..HEAD", "--results=results.json"];
     const slow = plant(...args, "--seconds=8", "--limit=1");
     expect(slow.error).toContain("src/total.test.ts is left out");
-    expect(results().errors[0].outcome).toBe("unclear");
+    expect(results().errors[0]?.outcome).toBe("unclear");
     const over = plant(...args, "--seconds=0.01");
     expect([over.status, over.lines], over.error).toEqual([
       1,
@@ -587,7 +611,7 @@ describe("a run on a diff", () => {
         "  7 more not tried, because the 0.01 s were over",
       ],
     ]);
-    expect(results().errors[6].outcome).toBe("not-tried");
+    expect(results().errors[6]?.outcome).toBe("not-tried");
   });
 
   test("a named test that fails without an error stops the run, and so does a wrong range", () => {
