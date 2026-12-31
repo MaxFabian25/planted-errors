@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+  Clock,
   Context,
   Duration,
   Effect,
@@ -16,6 +17,7 @@ import {
 import type { GroupMemory } from "./memory.ts";
 import {
   headOf,
+  uncommitted,
   MOST_TESTS,
   readDiff,
   reasonToSkip,
@@ -67,9 +69,10 @@ Usage: ${command} [OPTION...] SOURCE TEST PLANTS_JSON [ROOT] [-- TEST_ARGUMENT..
 Options, all before \`--\`:
   --diff A...B       Choose the errors: plant them in the JavaScript and TypeScript lines that the diff changes.
   --limit=N          Plant at most N errors of the diff. The default is ${String(DEFAULT_LIMIT)}.
-  --seconds=N        Plant no further error of the diff after N seconds, and leave out each test file that takes more than
-                     a quarter of them.
-  --results=FILE     Write what became of each error of the diff to FILE as JSON.
+  --seconds=N        Stop planting errors of the diff after N seconds, also in the middle of a run, and leave out each test
+                     file that takes more than a quarter of them. The errors come in the order in which they were picked.
+  --results=FILE     Write what became of each error of the diff to FILE as JSON. It names the commit that was tested, so
+                     every changed file that Git tracks has to be in a commit.
   --test=FILE        Use this test file for every file of the diff. Give it again for more files.
   --python=PROGRAM   Run a .py TEST with this interpreter. The default is ROOT/.venv's, or else python3 on your PATH.
   --network          Let the runs use the network.
@@ -1794,13 +1797,14 @@ type Measured = Effect.Success<ReturnType<typeof measure>>;
 const checkAgain = Effect.fnUntraced(function* (
   bench: Bench,
   { test, runner, result }: Measured,
+  mostSeconds: number = Infinity,
 ) {
   const again = yield* run(
     bench,
     test,
     runner,
     Option.none(),
-    unchangedLimits(yield* Machine, Infinity),
+    unchangedLimits(yield* Machine, mostSeconds),
   );
   const { passed, empty } = runner.read(again, result);
   if (!passed || empty) {
@@ -2078,7 +2082,7 @@ type Outcome =
 // Writes what became of each error, for a program that decides by it.
 const saveResults = Effect.fnUntraced(function* (
   { results }: Arguments,
-  root: string,
+  head: string,
   possible: number,
   picked: ReadonlyArray<Generated>,
   read: (error: Generated) => {
@@ -2087,7 +2091,6 @@ const saveResults = Effect.fnUntraced(function* (
   },
 ) {
   if (Option.isNone(results)) return;
-  const head = yield* attempt(() => headOf(root));
   const errors = picked.map((error) => ({
     file: error.file,
     line: error.line,
@@ -2115,6 +2118,18 @@ const plantDiff = Effect.fnUntraced(function* (
     options.positional[0] ??
       (yield* attempt(() => repositoryOf(process.cwd()))),
   );
+  // Somebody can commit while the tests run, and the results are true only of what the copies hold.
+  const head = Option.isSome(options.results)
+    ? yield* attempt(() => headOf(root))
+    : "";
+  const open = Option.isSome(options.results)
+    ? yield* attempt(() => uncommitted(root))
+    : [];
+  if (open.length > 0) {
+    return yield* new Halt({
+      message: `the results name the commit that was tested, so commit these first: ${some(open)}`,
+    });
+  }
   const {
     files: changed,
     binary,
@@ -2171,10 +2186,13 @@ const plantDiff = Effect.fnUntraced(function* (
       `The score covers no deleted line. The diff only deletes lines at these places, so plant an error of your own where a guard went: ${lostPlaces.join(" ")}\n`,
     );
   }
-  const began = performance.now();
+  const began = yield* Clock.currentTimeMillis;
+  const secondsLeft = Effect.map(Clock.currentTimeMillis, (now) =>
+    Math.max(0, options.seconds - (now - began) / 1000),
+  );
   const picked = pick(all, sources, options.limit);
   if (picked.length === 0) {
-    yield* saveResults(options, root, all.length, [], () => ({
+    yield* saveResults(options, head, all.length, [], () => ({
       outcome: "not-tried",
       tests: [],
     }));
@@ -2184,6 +2202,7 @@ const plantDiff = Effect.fnUntraced(function* (
     return 0;
   }
 
+  const shown = (test: string) => slashes(path.relative(root, test));
   const named: Array<string> = [];
   for (const test of options.tests) {
     named.push(yield* fileUnder(root, test));
@@ -2221,7 +2240,7 @@ const plantDiff = Effect.fnUntraced(function* (
           test,
           runner,
           false,
-          options.seconds / SHARE_OF_ONE_TEST,
+          Math.min(options.seconds / SHARE_OF_ONE_TEST, yield* secondsLeft),
         ),
       );
       if (Result.isSuccess(found)) {
@@ -2232,11 +2251,13 @@ const plantDiff = Effect.fnUntraced(function* (
         finder
       ) {
         // Such as a file whose tests all need another system.
-        yield* stdio.err(`${test} runs no test here, so it is left out.\n`);
+        yield* stdio.err(
+          `${shown(test)} runs no test here, so it is left out.\n`,
+        );
       } else if (Predicate.isTagged(found.failure, "Halt") && finder) {
         unusable.add(test);
         yield* stdio.err(
-          `${test} is left out, because ${found.failure.message}\n`,
+          `${shown(test)} is left out, because ${found.failure.message}\n`,
         );
       } else {
         return yield* found.failure;
@@ -2277,7 +2298,7 @@ const plantDiff = Effect.fnUntraced(function* (
           a.file === b.file ? a.start - b.start : a.file < b.file ? -1 : 1,
         );
     for (const error of inOrder) {
-      if ((performance.now() - began) / 1000 >= options.seconds) {
+      if ((yield* secondsLeft) === 0) {
         counts.left += 1;
         outcomes.set(error, "not-tried");
         continue;
@@ -2286,8 +2307,10 @@ const plantDiff = Effect.fnUntraced(function* (
       const place = `${error.file}:${String(error.line)}: ${error.says}`;
       let reached = false;
       let broken = "";
+      let ranOut = false;
       let failures: ReadonlyArray<Failure> = [];
       for (const one of benchesOf(error.file)) {
+        const seconds = yield* secondsLeft;
         const planted = yield* run(
           bench,
           one.test,
@@ -2296,7 +2319,7 @@ const plantDiff = Effect.fnUntraced(function* (
             relPath: error.file,
             text: (mark) => plantedText(source, error, mark),
           }),
-          one.limits,
+          { ...one.limits, seconds: Math.min(one.limits.seconds, seconds) },
         );
         reached ||= planted.reached;
         const results = one.runner.read(planted, one.result);
@@ -2312,6 +2335,13 @@ const plantDiff = Effect.fnUntraced(function* (
           break;
         }
         failures = [];
+        if (
+          seconds < one.limits.seconds &&
+          Option.exists(stopped, ({ verdict }) => verdict === "TIMED OUT")
+        ) {
+          ranOut = true;
+          break;
+        }
         if (Option.isSome(stopped)) {
           broken ||= `${stopped.value.verdict} ${place}; the run ${stopped.value.reason} and no test had failed`;
         } else if (!results.passed || !results.finished) {
@@ -2326,6 +2356,9 @@ const plantDiff = Effect.fnUntraced(function* (
           counts.unasserted += 1;
           yield* stdio.out(`${found.line}\n`);
         }
+      } else if (ranOut) {
+        counts.left += 1;
+        outcomes.set(error, "not-tried");
       } else if (broken !== "") {
         counts.broken += 1;
         outcomes.set(error, "broken");
@@ -2345,13 +2378,11 @@ const plantDiff = Effect.fnUntraced(function* (
       }
     }
     for (const one of failing) {
-      yield* checkAgain(bench, one);
+      yield* checkAgain(bench, one, options.seconds);
     }
-    yield* saveResults(options, root, all.length, picked, (error) => ({
+    yield* saveResults(options, head, all.length, picked, (error) => ({
       outcome: outcomes.get(error) ?? "not-tried",
-      tests: (testsOf.get(error.file) ?? []).map((test) =>
-        slashes(path.relative(root, test)),
-      ),
+      tests: (testsOf.get(error.file) ?? []).map((test) => shown(test)),
     }));
     const { caught: hits, missed, unreached, unclear, broken, left } = counts;
     const tried = picked.length - left;

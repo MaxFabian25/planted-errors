@@ -614,6 +614,72 @@ describe("a run on a diff", () => {
     expect(results().errors[6]?.outcome).toBe("not-tried");
   });
 
+  test("--seconds also ends an endless loop that an error starts, and gives it no verdict", () => {
+    commit({
+      "src/count.ts":
+        "export const count = () => {\n  let at = 0;\n  const step = () => { at += 1; };\n  while (at < 3) {\n    step();\n  }\n  return at;\n};\n",
+      "src/count.test.ts":
+        'import { expect, test } from "bun:test";\nimport { count } from "./count.ts";\n' +
+        'test("counts", () => { expect(count()).toBe(3); });\n',
+    });
+    commit({
+      "src/count.ts":
+        "export const count = () => {\n  let at = 0;\n  const step = () => { at += 1; };\n  while (at < 3) {\n    step(); // once\n  }\n  return at;\n};\n",
+    });
+    const began = performance.now();
+    const run = plant(
+      "--diff",
+      "HEAD~1..HEAD",
+      "--seconds=6",
+      "--results=results.json",
+    );
+    expect(performance.now() - began).toBeLessThan(40_000);
+    expect([run.status, run.lines], run.error).toEqual([
+      1,
+      [
+        "No score: no error was tried",
+        "  1 more not tried, because the 6 s were over",
+      ],
+    ]);
+    expect(results().errors.map(({ outcome }) => outcome)).toEqual([
+      "not-tried",
+    ]);
+  }, 60_000);
+
+  test("the results name the commit that was tested, also when another comes meanwhile", () => {
+    commit({
+      "src/total.ts": TOTAL,
+      "src/total.test.ts":
+        'import { expect, test } from "bun:test";\nimport { total } from "./total.ts";\n' +
+        `Bun.spawnSync(["git", "-C", ${JSON.stringify(root)}, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "later"]);\n` +
+        'test("adds a fee", () => { expect([total(5), total(20)]).toEqual([7, 20]); });\n',
+    });
+    const headNow = () =>
+      Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: root })
+        .stdout.toString()
+        .trim();
+    const tested = headNow();
+    // Its test writes to the repository itself, which the sandbox forbids.
+    plant(
+      "--no-sandbox",
+      "--diff",
+      "HEAD~1..HEAD",
+      "--results=results.json",
+      "--limit=1",
+    );
+    expect(headNow()).not.toBe(tested);
+    expect(results().head).toBe(tested);
+  });
+
+  test("the results need every tracked change in a commit", () => {
+    commit({ "src/total.ts": TOTAL });
+    write({ "src/total.ts": `${TOTAL}// open\n` });
+    const run = plant("--diff", "HEAD~1..HEAD", "--results=results.json");
+    expect(run.status).toBe(2);
+    expect(run.error).toContain("commit these first: src/total.ts");
+    expect(fs.existsSync(path.join(root, "results.json"))).toBe(false);
+  });
+
   test("a named test that fails without an error stops the run, and so does a wrong range", () => {
     commit({
       "src/total.ts": TOTAL,
