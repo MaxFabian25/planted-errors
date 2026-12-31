@@ -71,7 +71,7 @@ Score: 28 of 30 errors caught (93%), 1 of them not at an assertion
 ```
 
 - **What it plants.** It flips comparisons, `&&` and `||`, arithmetic and booleans, negates conditions, adds 1 to numbers, and drops returned values, thrown errors, fallbacks after `??`, loops, calls and assignments. It reads JavaScript and TypeScript, and names the changed files that it can't read.
-- **How many.** It plants at most 30, one for each changed line before a line gets a second one. `--limit=N` changes that. The text of the lines decides the order, so a second run plants the same mistakes. An estimate of the time comes first.
+- **How many.** It plants at most 30, one for each changed line before a line gets a second one. `--limit=N` changes that. The text of the lines decides the order, so a second run plants the same mistakes. An estimate of the time comes first. `--seconds=N` stops planting when the time is up, and leaves out a test file that takes more than a quarter of it.
 - **Which tests.** For each changed file it uses up to three test files that import it, also through other files, or that hold its name in quotes. Those that the diff changes come first. `--test=FILE` names the test files instead. Do that when one of them compares a file's text or checksum with what it was, because such a test catches every mistake without running the code.
 - **What is listed.** Each mistake that no test caught, and each one that only another error than an assertion caught. That can be the sandbox refusing a write, so no test may check for the mistake.
 - **Mistakes that change nothing.** The tool skips one that compiles to the same code. It can't recognise every mistake that leaves the meaning as it was, so it tells you where to look: a test ran the line of each `MISSED` mistake, and no test ran the line of one that was `NOT REACHED`. Only a `MISSED` one can mean the same.
@@ -110,7 +110,7 @@ bun add --dev planted-errors
 
 ```text
 planted-errors [OPTION...] SOURCE TEST PLANTS_JSON [ROOT] [-- TEST_ARGUMENT...]
-planted-errors [OPTION...] --diff A...B [--limit=N] [--test=FILE...] [ROOT] [-- TEST_ARGUMENT...]
+planted-errors [OPTION...] --diff A...B [--limit=N] [--seconds=N] [--results=FILE] [--test=FILE...] [ROOT] [-- TEST_ARGUMENT...]
 ```
 
 `ROOT` is the folder that the tool copies. A relative `SOURCE` or `TEST` starts there. `ROOT` defaults to the folder that holds `SOURCE`, or with `--diff` to the repository. Set it to your project's folder, as the `.` in the example does, when the code or its test imports packages or files from outside the source's folder.

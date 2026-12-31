@@ -36,6 +36,8 @@ const nameIn = (header: string) => {
   );
 };
 
+export const headOf = (root: string) => git(root, "rev-parse", "HEAD").trim();
+
 const HUNK = /^@@ -\S+ \+(\d+)(?:,(\d+))? @@/;
 
 // What a diff does to a file that it keeps, with the line numbers of the newer side.
