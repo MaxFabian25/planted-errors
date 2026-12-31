@@ -142,7 +142,7 @@ describe("the changed lines of a diff", () => {
     expect(lines("HEAD~1..HEAD")).toEqual({ "a.ts": [2] });
     write({ "a.ts": "0\n1\n2\n" });
     expect(() => lines("HEAD~1..HEAD")).toThrow(
-      "These files differ from HEAD, so its line numbers don't fit them: a.ts",
+      "so its line numbers don't fit them: a.ts",
     );
   });
 
@@ -517,6 +517,7 @@ describe("a run on a diff", () => {
     Schema.fromJsonString(
       Schema.Struct({
         possible: Schema.Int,
+        files: Schema.Record(Schema.String, Schema.String),
         errors: Schema.Array(
           Schema.Struct({
             file: Schema.String,
@@ -589,6 +590,36 @@ describe("a run on a diff", () => {
     expect(results()).toMatchObject({ possible: 0, errors: [] });
   });
 
+  const idIn = (commitish: string, file: string) =>
+    Bun.spawnSync(["git", "rev-parse", `${commitish}:${file}`], { cwd: root })
+      .stdout.toString()
+      .trim();
+
+  test("the results hold Git's ID of each code file that the diff changes and keeps", () => {
+    commit({ "old.ts": "export const old = 1;\n", "gone.ts": "1;\n" });
+    git("mv", "old.ts", "new.ts");
+    fs.rmSync(path.join(root, "gone.ts"));
+    commit({
+      "src/total.ts": TOTAL,
+      "src/total.d.ts": "export {};\n",
+      "README.md": "Text\n",
+    });
+    plant("--diff", "HEAD~1..HEAD", "--limit=1", "--results=results.json");
+    expect(results().files).toEqual({
+      "new.ts": idIn("HEAD", "new.ts"),
+      "src/total.ts": idIn("HEAD", "src/total.ts"),
+    });
+  });
+
+  test("code that isn't committed yet has the ID that its commit will give it, also with other line ends", () => {
+    commit({ ".gitattributes": "*.ts text\n", "src/total.ts": "1;\n" });
+    write({ "src/total.ts": TOTAL.replaceAll("\n", "\r\n") });
+    plant("--diff", "HEAD", "--limit=1", "--results=results.json", "src");
+    const { files } = results();
+    git("commit", "-q", "-a", "-m", "a change");
+    expect(files).toEqual({ "total.ts": idIn("HEAD", "src/total.ts") });
+  });
+
   test("--seconds leaves out a slow test file, and tries nothing once they are over", () => {
     commit({
       "src/total.ts": TOTAL,
@@ -653,7 +684,7 @@ describe("a run on a diff", () => {
     expect(failing.error).toContain("the unchanged copy fails");
     const unknown = plant("--diff", "nowhere..HEAD");
     expect([unknown.status, unknown.lines]).toEqual([2, []]);
-    expect(unknown.error).toContain("git diff failed");
+    expect(unknown.error).toContain("bad revision 'nowhere..HEAD'");
   });
 
   test("options that don't fit together print the usage", () => {

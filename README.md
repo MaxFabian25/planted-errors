@@ -78,6 +78,8 @@ Score: 28 of 30 errors caught (93%), 1 of them not at an assertion
 
 `A...B` is a range as `git diff` takes it. With three dots, it holds what `B` changed since it left `A`. With two dots, it compares the two ends, so it also holds the lines that only `A` changed since then. The changed files have to be as they are in `B`. `--diff A` compares `A` with your files, also when you haven't committed them.
 
+`--results=FILE` writes what became of each mistake as JSON, for a program that decides by it. Its `files` say which code was tested: the path of each changed JavaScript and TypeScript file, with the ID that Git gives to the tested content. The results still hold for a commit when `git rev-parse COMMIT:FILE` prints the same ID for each of its changed code files, also after a rebase. A changed code file that isn't in `files` wasn't tested. You can commit while the tool runs: the IDs always belong to the code in the copies.
+
 The score never covers a deleted line, because there is no line left to plant a mistake in. The tool names each place in your code where the diff only deletes lines, so that you can plant a mistake of your own where a guard went. It also names the code files that Git takes for binary, because Git shows no lines of those.
 
 ## The sandbox
