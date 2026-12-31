@@ -10,7 +10,7 @@ import {
   resolved,
   slashes,
 } from "./files.ts";
-import { isScript, loaderOf } from "./generate.ts";
+import { isReadable, isScript, loaderOf } from "./generate.ts";
 
 const gitWith = (
   input: Uint8Array | undefined,
@@ -225,7 +225,7 @@ export const readDiff = Effect.fnUntraced(function* (
     if (mode === "000000") deleted.push(file);
     // Git's line for a symlink is the path that it leads to, and for a submodule its commit. Neither is code.
     if (!mode.startsWith("100")) files.delete(file);
-    if (!isScript(file) || !/^1[02]0/.test(mode)) continue;
+    if (!isReadable(file) || !/^1[02]0/.test(mode)) continue;
     const content = yield* contentOf(path.join(root, file));
     if (Option.isNone(content)) {
       other.push(file);
@@ -254,15 +254,16 @@ export const readDiff = Effect.fnUntraced(function* (
 });
 
 const TEST = /[._](?:test|spec)\.[cm]?[jt]sx?$/;
+const BLOOD_TEST = /_tests?\.blood$/;
 const TEST_FOLDER =
   /(?:^|\/)(?:__tests__|__mocks__|tests?|specs?|e2e|fixtures?|testdata)\//;
 const GENERATED = /@generated|\bgenerated\b.*\b(?:do not|don't) edit\b/i;
 
 // Why the tool plants nothing in a file, or none when it does.
 export const reasonToSkip = (file: string, source: string) =>
-  !isScript(file)
-    ? "no JavaScript or TypeScript"
-    : TEST.test(file) || TEST_FOLDER.test(file)
+  !isReadable(file)
+    ? "no code in JavaScript, TypeScript or Blood"
+    : TEST.test(file) || BLOOD_TEST.test(file) || TEST_FOLDER.test(file)
       ? "tests"
       : GENERATED.test(source.split("\n", 5).join("\n"))
         ? "generated"

@@ -14,6 +14,14 @@ import {
   Schedule,
   Schema,
 } from "effect";
+import type { Unreadable } from "./blood.ts";
+import {
+  bloodManifest,
+  errorsInBlood,
+  isBlood,
+  markedSources,
+  marksIn,
+} from "./blood.ts";
 import type { Code } from "./diff.ts";
 import type { GroupMemory } from "./memory.ts";
 import {
@@ -33,7 +41,13 @@ import {
   slashes,
 } from "./files.ts";
 import type { Generated } from "./generate.ts";
-import { errorsIn, KINDS, pick, plantedText } from "./generate.ts";
+import {
+  errorsIn,
+  inPickingOrder,
+  KINDS,
+  pick,
+  plantedText,
+} from "./generate.ts";
 import { groupMemory } from "./memory.ts";
 import type { Sandbox } from "./sandbox.ts";
 import {
@@ -67,7 +81,7 @@ Usage: ${command} [OPTION...] SOURCE TEST PLANTS_JSON [ROOT] [-- TEST_ARGUMENT..
        ${command} [OPTION...] --diff A...B [--limit=N] [--seconds=N] [--results=FILE] [--test=FILE...] [ROOT] [-- TEST_ARGUMENT...]
 
 Options, all before \`--\`:
-  --diff A...B       Choose the errors: plant them in the JavaScript and TypeScript lines that the diff changes.
+  --diff A...B       Choose the errors: plant them in the JavaScript, TypeScript and Blood lines that the diff changes.
   --limit=N          Plant at most N errors of the diff. The default is ${String(DEFAULT_LIMIT)}.
   --seconds=N        Stop planting errors of the diff after N seconds, also in the middle of a run, and leave out each test
                      file that takes more than a quarter of them. The errors come in the order in which they were picked.
@@ -94,6 +108,9 @@ flips comparisons, \`&&\` and \`||\`, arithmetic and booleans, negates condition
 values, thrown errors, fallbacks after \`??\`, loops, calls and assignments. It skips tests, generated files, types, console
 calls and errors that compile to the same code. It picks one error per changed line before it gives a line a second one, in
 an order that the lines' text decides, so a second run plants the same ones.
+In Blood code, it flips \`==\` and \`!=\`, swaps \`&&\` and \`||\`, drops a \`!\` and negates the condition of an \`if\`. Blood picks the
+tests itself: those beside each changed file, and those of its callers one step away. A test that fails without an error is
+left out. The packages that the code needs have to be fetched already, as with \`blood pkg fetch\`.
 Without --test, it uses up to ${String(MOST_TESTS)} test files for each changed file: those that import it, also through other files, or
 that hold its name in quotes. Test files in the diff come first, then those with the same name, then the nearest. An error
 runs against them one by one until a test fails.
@@ -111,8 +128,8 @@ caught.
 RESULTS AS DATA. The file of --results holds {"possible": N, "files": {...}, "errors": [...]}, with the errors in the order
 in which the tool picked them. Each has its file, line, kind (${KINDS.join(", ")}), says, tests and
 outcome: caught, not-asserted, missed, not-reached, unclear, broken, or not-tried when the time was up.
-\`files\` says which code was tested. It holds the path from ROOT of each JavaScript and TypeScript file that the diff changes
-and doesn't delete, with the ID that Git gives to the content that was tested. The results hold for a commit as long as
+\`files\` says which code was tested. It holds the path from ROOT of each JavaScript, TypeScript and Blood file that the diff
+changes and doesn't delete, with the ID that Git gives to the content that was tested. The results hold for a commit as long as
 \`git rev-parse COMMIT:FILE\` prints that ID for each of its changed files, also after a rebase. A file that isn't in \`files\`
 wasn't tested. When one of these files changes before the first run, the tool reads the diff again.
 The score never covers a deleted line. On stderr, the tool names the places where the diff only deletes code, the files that
@@ -234,7 +251,14 @@ interface Runner {
     readonly folder: string;
     readonly test: string;
     readonly report: string;
+    // The unchanged copy's own run, once there is one.
+    readonly unchanged: Option.Option<RunResult>;
   }) => ReadonlyArray<string>;
+  // The folder that TEST runs in, where that isn't the one you are in.
+  readonly folder?: string;
+  // Variables for the run. `store` is a folder for what a compiler keeps. The unchanged copy's run fills it, and each later
+  // run gets a copy of it.
+  readonly variables?: (store: string) => Readonly<Record<string, string>>;
   // `unchanged` is the unchanged copy's own run.
   readonly read: (run: RunResult, unchanged: RunResult) => Results;
   // What a person reads when the unchanged copy fails, for a runner whose output is written for programs.
@@ -577,7 +601,11 @@ const bloodLine = Schema.decodeUnknownOption(
           name: Schema.String,
           // Null for a test that didn't run, because the compiler refused it or `--list` only names it.
           observation: Schema.NullOr(
-            Schema.Struct({ stop: Schema.String, detail: Schema.String }),
+            Schema.Struct({
+              stop: Schema.String,
+              detail: Schema.String,
+              stderr: Schema.String,
+            }),
           ),
         }),
       ),
@@ -590,6 +618,7 @@ const bloodLine = Schema.decodeUnknownOption(
 // How a test ends that Blood counts as failed. It gives no verdict for one that ends as "Gap" or "Drift", for example
 // because the test turned every generated input away, and puts that test among the refusals.
 const BLOOD_FAILED = new Set(["Failed", "Timeout", "Crash"]);
+const BLOOD_PASSED = "Complete";
 // Blood's refusals when nothing is wrong but no test was picked. Any other one is an error, such as a syntax error.
 const BLOOD_UNPICKED = new Set(["no matching tests", "unknown test target"]);
 // Blood's own words for a failed `assert`, compiled and in its virtual machine.
@@ -631,21 +660,73 @@ const bloodReport = ({ output }: RunResult) => {
           ]
         : [],
     ),
+    passed: found.choices.flatMap(({ name, observation }) =>
+      observation?.stop === BLOOD_PASSED
+        ? [{ name, printed: observation.stderr }]
+        : [],
+    ),
+    // The tests that ran and did not pass.
+    unusable: found.choices.flatMap(({ name, observation }) =>
+      observation === null || observation.stop === BLOOD_PASSED ? [] : [name],
+    ),
     refused: found.refusals,
   }));
 };
 
-// A Blood file, run by the user's own Blood.
-const blood: Runner = {
+// The tests that passed in a run.
+const bloodPassed = (run: RunResult) =>
+  Option.match(bloodReport(run), {
+    onNone: () => [],
+    onSome: ({ passed }) => passed,
+  });
+
+// Where Blood keeps the packages that it fetched for the user. The sandbox has another HOME.
+const bloodPackages = (environment: Machine["Service"]["environment"]) => {
+  const home = environment["HOME"] ?? environment["USERPROFILE"] ?? "";
+  const cache = environment["XDG_CACHE_HOME"] ?? path.join(home, ".cache");
+  return environment["BLOOD_PKG_CACHE"] ?? path.resolve(cache, "blood/v1/pkgs");
+};
+
+// Blood files, run by the user's own Blood in `folder`. With `sources`, TEST is only the file that describes their
+// package, and Blood picks the tests that stand beside each source or call it.
+const bloodFor = (
+  folder: string,
+  packages: string,
+  sources: ReadonlyArray<string> = [],
+  options: ReadonlyArray<string> = [],
+  // The tests to run, in place of all those that passed on the unchanged copy.
+  chosen: ReadonlyArray<string> = [],
+): Runner => ({
   name: "Blood",
-  command: ({ test }) => {
+  folder,
+  variables: (store) => ({
+    BLOOD_DB: path.join(store, "db"),
+    // The compiled objects. Without them each run would compile them all again.
+    BLOOD_CACHE_DIR: path.join(store, "cache"),
+    BLOOD_PKG_CACHE: packages,
+  }),
+  command: ({ test, unchanged }) => {
     const program = Bun.which("blood");
     if (program === null) {
       throw new Error("no blood on PATH runs the test");
     }
-    return [program, "--json", "test", test];
+    if (sources.length === 0) return [program, "--json", "test", test];
+    // Picking the tests takes most of the time, so only the first run does it.
+    const names = chosen[0]
+      ? chosen
+      : Option.match(unchanged, {
+          onNone: () => [],
+          onSome: (run) => bloodPassed(run).map(({ name }) => name),
+        });
+    return [
+      program,
+      "--json",
+      "test",
+      ...options,
+      ...(names[0] ? names : sources),
+    ];
   },
-  read: (run) =>
+  read: (run, unchanged) =>
     Option.match(bloodReport(run), {
       // Blood prints no report when it can't read the package.
       onNone: () => ({
@@ -656,7 +737,12 @@ const blood: Runner = {
         last: lastLine(run.output),
       }),
       onSome: ({ empty, failed, refused }) => ({
-        passed: Option.contains(run.status, 0),
+        // Where Blood picked the tests, those that don't pass on the unchanged copy are left out, and the others can still catch.
+        passed:
+          Option.contains(run.status, 0) ||
+          (run === unchanged &&
+            sources.length > 0 &&
+            bloodPassed(run).length > 0),
         failed: distinct(failed),
         finished: true,
         empty,
@@ -671,7 +757,7 @@ const blood: Runner = {
           .map(({ name, why }) => `${name}: ${why}`)
           .join("\n"),
     }),
-};
+});
 
 // The reporter that Vitest loads beside its own. It adds a line to the report when a test of TEST ends and one when the
 // run ends, so that a run that the tool stops has still named the tests that failed before. Vitest takes TEST as a part
@@ -778,9 +864,6 @@ const runnerOf = (
   if (test.endsWith(".py")) {
     return Option.some(pythonFor(interpreter, root));
   }
-  if (test.endsWith(".blood")) {
-    return Option.some(blood);
-  }
   const imports = importsOf(test);
   if (
     imports.includes("bun:test") ||
@@ -837,6 +920,7 @@ const OPTIONS = new Set([
   TESTS,
 ]);
 const SHARE_OF_ONE_TEST = 4; // of the time that --seconds gives
+const SHARE_OF_BLOOD = 1.5; // its first run compiles the package, and the later ones are several times as fast
 const DEFAULT_LIMIT = 30; // errors that --diff plants
 // What each copy leaves out, beside each folder with a pyvenv.cfg. A virtual environment links to a Python outside ROOT,
 // also when .venv is a link itself, and bytecode in __pycache__ could hide a plant.
@@ -1304,6 +1388,8 @@ interface Mutation {
 // What the runs of one start of the tool share.
 interface Bench {
   readonly snapshot: string;
+  // What a compiler kept in the run of an unchanged copy, if it is there.
+  readonly store: string;
   readonly cowState: CowState;
   readonly sandbox: Sandbox;
   readonly root: string;
@@ -1319,11 +1405,13 @@ const run = (
   bench: Bench,
   test: string,
   runner: Runner,
-  mutation: Option.Option<Mutation>,
+  mutations: ReadonlyArray<Mutation>,
   limits: Limits,
+  unchanged: Option.Option<RunResult> = Option.none(),
 ) =>
   Effect.gen(function* () {
-    const { snapshot, sandbox, root, folder, copyName, testArguments } = bench;
+    const { snapshot, sandbox, root, copyName, testArguments } = bench;
+    const folder = runner.folder ?? bench.folder;
     const machine = yield* Machine;
     const scratchFolder = yield* Effect.acquireRelease(
       createTemporaryFolder("plant-"),
@@ -1346,10 +1434,15 @@ const run = (
     if (!sandbox.overlay) {
       yield* cloneSnapshot(snapshot, copy, bench.cowState);
     }
+    const store = beside("store");
+    if (runner.variables) {
+      yield* fs.existsSync(bench.store)
+        ? cloneSnapshot(bench.store, store, bench.cowState)
+        : Effect.sync(() => fs.mkdirSync(store));
+    }
     const started = yield* Effect.try({
       try: () => {
-        if (Option.isSome(mutation)) {
-          const { relPath, text } = mutation.value;
+        for (const { relPath, text } of mutations) {
           const file = sandbox.overlay
             ? fileToPlant(snapshot, relPath, beside("changes"))
             : fileToPlant(copy, relPath);
@@ -1365,6 +1458,7 @@ const run = (
             folder: cwd,
             test: `./${slashes(path.relative(folder, test))}`,
             report,
+            unchanged,
           }),
           ...testArguments.map((argument) =>
             argument.replaceAll(FRESH, beside("fresh")),
@@ -1377,10 +1471,13 @@ const run = (
             Bun.spawn([...command], {
               // An overlay is mounted only once the sandbox runs, which then goes to `cwd` itself.
               cwd: sandbox.overlay ? scratch : cwd,
-              env: sandbox.variables(
-                place,
-                testEnvironment(machine.environment, root, copy, cwd),
-              ),
+              env: {
+                ...sandbox.variables(
+                  place,
+                  testEnvironment(machine.environment, root, copy, cwd),
+                ),
+                ...runner.variables?.(store),
+              },
               stdio: ["ignore", fd, fd, ...handles],
               // A process group of its own, so that Ctrl-C reaches only the tool and `stop` can end all that TEST started.
               // Windows has no process groups.
@@ -1439,6 +1536,15 @@ const run = (
       report: fs.existsSync(report) ? fs.readFileSync(report, "utf8") : "",
       reached: fs.existsSync(reached),
     };
+    if (
+      typeof ended === "number" &&
+      mutations.length === 0 &&
+      Option.isNone(unchanged) &&
+      fs.existsSync(store)
+    ) {
+      fs.rmSync(bench.store, { recursive: true, force: true });
+      fs.renameSync(store, bench.store);
+    }
     if (typeof ended === "string") {
       return {
         status: Option.none(),
@@ -1606,6 +1712,11 @@ const chooseRunner = Effect.fnUntraced(function* (
   root: string,
   test: string,
 ) {
+  if (isBlood(test)) {
+    const about = (yield* bloodManifest(root, test)) ?? test;
+    const { environment } = yield* Machine;
+    return bloodFor(path.dirname(about), bloodPackages(environment));
+  }
   const found = yield* attempt(() => runnerOf(test, root, interpreter));
   if (Option.isNone(found)) {
     return yield* new Halt({
@@ -1713,6 +1824,7 @@ const openBench = Effect.fnUntraced(function* (
   const here = resolved(process.cwd());
   const bench: Bench = {
     snapshot: path.join(snapshotFolder.path, "root"),
+    store: path.join(snapshotFolder.path, "store"),
     cowState: { supported: true },
     sandbox,
     root,
@@ -1760,7 +1872,7 @@ const measure = Effect.fnUntraced(function* (
     bench,
     test,
     runner,
-    Option.none(),
+    [],
     unchangedLimits(machine, mostSeconds),
   );
   const wall = (performance.now() - began) / 1000;
@@ -1818,8 +1930,9 @@ const checkAgain = Effect.fnUntraced(function* (
     bench,
     test,
     runner,
-    Option.none(),
+    [],
     unchangedLimits(yield* Machine, mostSeconds),
+    Option.some(result),
   );
   const { passed, empty } = runner.read(again, result);
   if (!passed || empty) {
@@ -1912,7 +2025,7 @@ const plantListed = Effect.fnUntraced(function* (
         bench,
         test,
         runner,
-        Option.some({ relPath: path.relative(root, file), text: () => text }),
+        [{ relPath: path.relative(root, file), text: () => text }],
         limits,
       );
     const scored = resolvedPlants.filter((plant) => plant.label !== rule);
@@ -2173,9 +2286,13 @@ const plantDiff = Effect.fnUntraced(function* (
     }
     if (lines.size === 0) continue;
     if (reason === undefined) {
-      const found = yield* Effect.result(
-        attempt(() => errorsIn(file, source, lines)),
-      );
+      const errors: Effect.Effect<
+        ReadonlyArray<Generated>,
+        Halt | Unreadable
+      > = isBlood(file)
+        ? Effect.fromResult(errorsInBlood(file, source, lines))
+        : attempt(() => errorsIn(file, source, lines));
+      const found = yield* Effect.result(errors);
       if (Result.isSuccess(found)) {
         all.push(...found.success);
         sources.set(file, source);
@@ -2201,8 +2318,8 @@ const plantDiff = Effect.fnUntraced(function* (
   const secondsLeft = Effect.map(Clock.currentTimeMillis, (now) =>
     Math.max(0, options.seconds - (now - began) / 1000),
   );
-  const picked = pick(all, sources, options.limit);
-  if (picked.length === 0) {
+  const firstPicked = pick(all, sources, options.limit);
+  if (firstPicked.length === 0) {
     yield* saveResults(options, code, all.length, [], () => ({
       outcome: "not-tried",
       tests: [],
@@ -2218,12 +2335,37 @@ const plantDiff = Effect.fnUntraced(function* (
   for (const test of options.tests) {
     named.push(yield* fileUnder(root, test));
   }
+  // Which errors in Blood code a test gets to shows only once the tests have run, so all files with one are tested.
+  const inBlood = all.filter(({ file }) => isBlood(file));
+  const pickedFiles = unique(
+    [...firstPicked, ...inBlood].map((error) => error.file),
+  );
   const finder =
     named.length > 0
       ? undefined
-      : yield* attempt(() => testFinder(root, new Set(changed.keys())));
+      : pickedFiles.every(isBlood)
+        ? () => ({ tests: [], others: 0 })
+        : yield* attempt(() => testFinder(root, new Set(changed.keys())));
   const testsOf = new Map<string, ReadonlyArray<string>>();
-  for (const file of unique(picked.map((error) => error.file))) {
+  const packages = bloodPackages((yield* Machine).environment);
+  // Blood finds the tests itself. One run does that for all the files of a package.
+  const bloodSources = new Map<string, Array<string>>();
+  for (const file of pickedFiles) {
+    if (isBlood(file) && finder) {
+      const full = path.join(root, file);
+      const about = yield* bloodManifest(root, full);
+      if (about === undefined) {
+        testsOf.set(file, []);
+        yield* stdio.err(`${file} belongs to no Blood package in ${root}\n`);
+        continue;
+      }
+      testsOf.set(file, [about]);
+      bloodSources.set(about, [
+        ...(bloodSources.get(about) ?? []),
+        `./${slashes(path.relative(path.dirname(about), full))}`,
+      ]);
+      continue;
+    }
     const found = finder?.(file);
     testsOf.set(
       file,
@@ -2256,18 +2398,37 @@ const plantDiff = Effect.fnUntraced(function* (
     const measured = new Map<string, Measured>();
     const unusable = new Set<string>();
     for (const test of tests) {
-      const runner = yield* chooseRunner(options, root, test);
+      const from = bloodSources.get(test);
+      const runner = from
+        ? bloodFor(path.dirname(test), packages, from)
+        : yield* chooseRunner(options, root, test);
       const found = yield* Effect.result(
         measure(
           bench,
           test,
           runner,
           false,
-          Math.min(options.seconds / SHARE_OF_ONE_TEST, yield* secondsLeft),
+          Math.min(
+            options.seconds / (from ? SHARE_OF_BLOOD : SHARE_OF_ONE_TEST),
+            yield* secondsLeft,
+          ),
         ),
       );
       if (Result.isSuccess(found)) {
-        measured.set(test, found.success);
+        const one = found.success;
+        measured.set(test, one);
+        const leftOut = from
+          ? Option.match(bloodReport(one.result), {
+              onNone: () => [],
+              onSome: (report) => report.unusable,
+            })
+          : [];
+        if (leftOut.length > 0) {
+          unusable.add(test);
+          yield* stdio.err(
+            `Left out, because they don't pass on the unchanged copy: ${some(leftOut)}\n`,
+          );
+        }
       } else if (
         Predicate.isTagged(found.failure, "Halt") &&
         found.failure.noTests &&
@@ -2288,8 +2449,83 @@ const plantDiff = Effect.fnUntraced(function* (
     }
     const benchesOf = (file: string) =>
       (testsOf.get(file) ?? []).flatMap((test) => measured.get(test) ?? []);
+    // One run with a mark at each error shows which ones the tests get to.
+    const reachedInBlood = new Map<Generated, Array<string>>();
+    const unknown = new Set(
+      inBlood.filter(
+        ({ probe }) => probe === undefined || finder === undefined,
+      ),
+    );
+    for (const [test, from] of bloodSources) {
+      const one = measured.get(test);
+      if (one === undefined) continue;
+      const here = inBlood.filter(
+        ({ file }) => testsOf.get(file)?.[0] === test,
+      );
+      const marked = yield* run(
+        bench,
+        test,
+        bloodFor(path.dirname(test), packages, from, ["--show-output"]),
+        [...markedSources(sources, here)].map(([file, text]) => ({
+          relPath: file,
+          text: () => text,
+        })),
+        {
+          ...one.limits,
+          seconds: Math.min(one.limits.seconds, yield* secondsLeft),
+        },
+        Option.some(one.result),
+      );
+      if (!one.runner.read(marked, one.result).passed) {
+        for (const error of here) unknown.add(error);
+        yield* stdio.err(
+          `The tool can't tell which lines the tests of ${shown(test)} run, because their run with a mark at each error ${ending(marked, one.runner)}\n`,
+        );
+        continue;
+      }
+      for (const { name, printed } of bloodPassed(marked)) {
+        for (const at of marksIn(printed)) {
+          const error = here[at];
+          if (error) {
+            reachedInBlood.set(error, [
+              ...(reachedInBlood.get(error) ?? []),
+              name,
+            ]);
+          }
+        }
+      }
+    }
+    const isTried = (error: Generated) =>
+      reachedInBlood.has(error) ||
+      (unknown.has(error) && benchesOf(error.file).length > 0);
+    // An error that no test gets to needs no run, so it takes only a place that is left.
+    const others = firstPicked.filter(({ file }) => !isBlood(file));
+    const bloodPicks = [
+      ...pick(inBlood.filter(isTried), sources, options.limit),
+      ...pick(
+        inBlood.filter((error) => !isTried(error)),
+        sources,
+        options.limit,
+      ),
+    ];
+    const picked =
+      finder === undefined || inBlood.length === 0
+        ? firstPicked
+        : [
+            ...inPickingOrder([
+              ...others,
+              ...bloodPicks.slice(0, options.limit - others.length),
+            ]),
+          ];
+    if (finder && inBlood.length > 0) {
+      const unseen = inBlood.filter((error) => !isTried(error)).length;
+      yield* stdio.err(
+        `The tests of Blood code get to ${String(inBlood.length - unseen)} of the ${String(inBlood.length)} errors that its changed lines can hold.\n`,
+      );
+    }
     const most =
       picked
+        .filter((error) => !isBlood(error.file) || !finder || isTried(error))
         .flatMap(({ file }) => benchesOf(file))
         .reduce((sum, { wall }) => sum + wall, 0) +
       [...measured.values()].reduce((sum, { wall }) => sum + wall, 0);
@@ -2331,21 +2567,30 @@ const plantDiff = Effect.fnUntraced(function* (
       }
       const source = sources.get(error.file) ?? "";
       const place = `${error.file}:${String(error.line)}: ${error.says}`;
-      let reached = false;
+      let reached = reachedInBlood.has(error);
       let broken = "";
       let ranOut = false;
       let failures: ReadonlyArray<Failure> = [];
-      for (const one of benchesOf(error.file)) {
+      const isUnseen = isBlood(error.file) && finder && !isTried(error);
+      for (const one of isUnseen ? [] : benchesOf(error.file)) {
         const seconds = yield* secondsLeft;
+        const names = reachedInBlood.get(error);
+        const from = bloodSources.get(one.test);
         const planted = yield* run(
           bench,
           one.test,
-          one.runner,
-          Option.some({
-            relPath: error.file,
-            text: (mark) => plantedText(source, error, mark),
-          }),
+          // A test that doesn't get to the error can't notice it.
+          names && from
+            ? bloodFor(path.dirname(one.test), packages, from, [], names)
+            : one.runner,
+          [
+            {
+              relPath: error.file,
+              text: (mark) => plantedText(source, error, mark),
+            },
+          ],
           { ...one.limits, seconds: Math.min(one.limits.seconds, seconds) },
+          Option.some(one.result),
         );
         reached ||= planted.reached;
         const results = one.runner.read(planted, one.result);
@@ -2389,7 +2634,10 @@ const plantDiff = Effect.fnUntraced(function* (
         counts.broken += 1;
         outcomes.set(error, "broken");
         yield* stdio.out(`${broken}\n`);
-      } else if (testsOf.get(error.file)?.some((test) => unusable.has(test))) {
+      } else if (
+        (unknown.has(error) && !isUnseen) ||
+        testsOf.get(error.file)?.some((test) => unusable.has(test))
+      ) {
         counts.unclear += 1;
         outcomes.set(error, "unclear");
         yield* stdio.out(`UNCLEAR ${place}\n`);
@@ -2408,7 +2656,13 @@ const plantDiff = Effect.fnUntraced(function* (
     }
     yield* saveResults(options, copied, all.length, picked, (error) => ({
       outcome: outcomes.get(error) ?? "not-tried",
-      tests: (testsOf.get(error.file) ?? []).map((test) => shown(test)),
+      tests: (testsOf.get(error.file) ?? []).flatMap((test) => {
+        const one = measured.get(test);
+        return one && bloodSources.has(test)
+          ? (reachedInBlood.get(error) ??
+              bloodPassed(one.result).map(({ name }) => name))
+          : [shown(test)];
+      }),
     }));
     const { caught: hits, missed, unreached, unclear, broken, left } = counts;
     const tried = picked.length - left;
@@ -2420,7 +2674,7 @@ const plantDiff = Effect.fnUntraced(function* (
         ? `${String(unreached)} not reached, because no test ran the line`
         : "",
       unclear > 0
-        ? `${String(unclear)} unclear, because a test file was left out`
+        ? `${String(unclear)} unclear, because ${unknown.size > 0 ? "a test was left out or nothing shows whether one ran the line" : "a test file was left out"}`
         : "",
       left > 0
         ? `${String(left)} more not tried, because the ${String(options.seconds)} s were over`
