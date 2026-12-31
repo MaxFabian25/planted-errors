@@ -427,7 +427,7 @@ pub fn is_shut(cents: u64) -> bool { cents == 0 }
       });
       const { lines, error } = plantDiff();
       expect(error).toContain(
-        "Left out, because they fail on the unchanged copy: till.sum.always fails",
+        "Left out, because they don't pass on the unchanged copy: till.sum.always fails",
       );
       expect(lines[0]).toBe(
         "UNCLEAR till/src/sum.blood:5: `cents == 0` became `cents != 0`",
@@ -435,6 +435,35 @@ pub fn is_shut(cents: u64) -> bool { cents == 0 }
       expect(lines[1]).toStartWith("Score: 1 of 2 errors caught (50%)");
     },
   );
+
+  bloodTest("a test without a verdict is left out in the same way", () => {
+    commit({
+      "package.blood": 'Package { name: "lone" }\n',
+      "lone.blood":
+        "namespace lone\n\npub fn is_one(n: u64) -> bool { false }\n",
+      "lone_tests.blood": `namespace lone
+
+test "one" { assert is_one(1) }
+
+test "turns every draw away" (seed: u64, mut t: std.Tape) {
+    let n = t.pick(2)
+    t.assume(!is_one(1))
+    assert n < 9
+}
+`,
+    });
+    commit({
+      "lone.blood":
+        "namespace lone\n\npub fn is_one(n: u64) -> bool { n == 1 }\n",
+    });
+    const { error, results } = plantDiff();
+    expect(error).toContain(
+      "Left out, because they don't pass on the unchanged copy: lone.turns every draw away",
+    );
+    expect(
+      results.errors.map(({ outcome, tests }) => [outcome, tests]),
+    ).toEqual([["caught", ["lone.one"]]]);
+  });
 
   bloodTest("code that no test reaches is not reached, without a run", () => {
     commit({

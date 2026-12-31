@@ -240,6 +240,16 @@ export const errorsInBlood = (
   // whole condition does, so Blood refuses the condition the other way round.
   const names = (from: number, to: number) => {
     for (let at = from; at <= to; at += 1) {
+      const end = pairs.get(at);
+      if (end !== undefined && end > at) {
+        // A name from inside a call or a closure ends there. Only plain parentheses pass it on.
+        const before = textAt(at - 1);
+        const isGroup =
+          textAt(at) === "(" &&
+          (ENDS.has(before) || !/^[\p{L}\p{N}_)\]?]/u.test(before));
+        if (!isGroup) at = end;
+        continue;
+      }
       if (textAt(at) !== "is" || textAt(at - 1) === ".") continue;
       for (let here = at + 1; here <= to; here += 1) {
         if (LOGIC.has(textAt(here))) break;
@@ -247,7 +257,11 @@ export const errorsInBlood = (
         if (close === undefined || close < here) continue;
         for (let inner = here + 1; inner < close; inner += 1) {
           const word = textAt(inner);
-          if (WORD.test(word) && word !== "_" && textAt(inner - 1) !== ".") {
+          if (
+            WORD.test(word) &&
+            !["_", "true", "false"].includes(word) &&
+            textAt(inner - 1) !== "."
+          ) {
             return true;
           }
         }
@@ -314,6 +328,10 @@ export const errorsInBlood = (
     // Without a value before it, `||` starts a closure.
     if (from === at) return;
     if (!isEquality && names(from, at - 1)) return;
+    // With `||` in its place, the body would miss a name that a later part of the `&&` gives.
+    if (token.text === "&&" && names(at + 1, endOfRight(at, new Set(["||"])))) {
+      return;
+    }
     const to = endOfRight(at, new Set([...stops, ...LOGIC]));
     const text = SWAPS[token.text] ?? "";
     const { start, end } = token;
@@ -373,6 +391,7 @@ export const errorsInBlood = (
       swap(at, token);
     } else if (text === "!") {
       const to = endOfNegated(at);
+      if (names(at, to)) continue;
       add(
         "negation",
         at,

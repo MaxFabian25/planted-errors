@@ -84,10 +84,10 @@ The score never covers a deleted line, because there is no line left to plant a 
 
 ### Mistakes in Blood
 
-In Blood, `--diff` turns decisions round: it flips `==` and `!=`, swaps `&&` and `||`, drops a `!`, and negates the condition of an `if`. It leaves out conditions that Blood would refuse the other way round, such as `x is .Some(v) && v > 1`, and those of `while` loops.
+In Blood, `--diff` turns decisions round: it flips `==` and `!=`, swaps `&&` and `||`, drops a `!`, and negates the condition of an `if`. It leaves out conditions that Blood would refuse the other way round, such as `x is .Some(v) && v > 1`, those of `while` loops, and code inside a string's `${…}`.
 
 - **Which tests.** Blood picks them itself: those beside each changed file, and those of its callers one step away. One run picks for all changed files of a package or workspace. The later runs name only the tests that get to the mistake, and are several times as fast as the first one. Tests in another language that start your built program aren't used, so what only they cover is `NOT REACHED`. They can run with `--test=FILE` when they can build the program in the sandbox. A mistake that a test named this way doesn't catch is `UNCLEAR`, because the tool can't see whether it ran the line.
-- **A test that fails on the unchanged copy** is left out and named, and the others still count. A mistake that they don't catch is then `UNCLEAR`.
+- **A test that fails or gives no verdict on the unchanged copy** is left out and named, and the others still count. A mistake that they don't catch is then `UNCLEAR`.
 - **Which lines the tests run** shows in one more run, with a `dbg` at each possible mistake. So `--limit` counts the mistakes that a test can notice first. Blood allows no `dbg` in the `if` of a `match` arm, so a mistake there that no test catches is `UNCLEAR`.
 - **Packages** that yours depends on have to be there already, because the sandbox has no network. `blood pkg fetch` gets them.
 

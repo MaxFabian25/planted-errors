@@ -41,6 +41,15 @@ describe("the errors for Blood code", () => {
     ["if a(b == c) { d }", "if !(a(b == c)) { d }", "if a(b != c) { d }"],
     // The name `v` holds only where the whole condition does.
     ["if x is .Some(v) && v { c }"],
+    ["if a && x is .Some(v) { v }"],
+    ["if a && b && x is .Some(v) { v }"],
+    ["if a && (x is .Some(v)) { v }"],
+    ["let f = !(x is .Some(v)) || v"],
+    // These give no name that the rest needs.
+    ["let f = a && x is .Some(_)", "let f = a || x is .Some(_)"],
+    ["let f = a && x is .Ok(true)", "let f = a || x is .Ok(true)"],
+    ["let f = !(a() is .Ok(true))", "let f = (a() is .Ok(true))"],
+    ["let f = !a({ b => b is .Some(v) })", "let f = a({ b => b is .Some(v) })"],
     ["if x is .Quota { reset } { c }"],
     [
       "if x is .Quota { reset } && a == reset { c }",

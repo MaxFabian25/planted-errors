@@ -81,7 +81,7 @@ Usage: ${command} [OPTION...] SOURCE TEST PLANTS_JSON [ROOT] [-- TEST_ARGUMENT..
        ${command} [OPTION...] --diff A...B [--limit=N] [--seconds=N] [--results=FILE] [--test=FILE...] [ROOT] [-- TEST_ARGUMENT...]
 
 Options, all before \`--\`:
-  --diff A...B       Choose the errors: plant them in the JavaScript and TypeScript lines that the diff changes.
+  --diff A...B       Choose the errors: plant them in the JavaScript, TypeScript and Blood lines that the diff changes.
   --limit=N          Plant at most N errors of the diff. The default is ${String(DEFAULT_LIMIT)}.
   --seconds=N        Stop planting errors of the diff after N seconds, also in the middle of a run, and leave out each test
                      file that takes more than a quarter of them. The errors come in the order in which they were picked.
@@ -618,6 +618,7 @@ const bloodLine = Schema.decodeUnknownOption(
 // How a test ends that Blood counts as failed. It gives no verdict for one that ends as "Gap" or "Drift", for example
 // because the test turned every generated input away, and puts that test among the refusals.
 const BLOOD_FAILED = new Set(["Failed", "Timeout", "Crash"]);
+const BLOOD_PASSED = "Complete";
 // Blood's refusals when nothing is wrong but no test was picked. Any other one is an error, such as a syntax error.
 const BLOOD_UNPICKED = new Set(["no matching tests", "unknown test target"]);
 // Blood's own words for a failed `assert`, compiled and in its virtual machine.
@@ -660,9 +661,13 @@ const bloodReport = ({ output }: RunResult) => {
         : [],
     ),
     passed: found.choices.flatMap(({ name, observation }) =>
-      observation === null || BLOOD_FAILED.has(observation.stop)
-        ? []
-        : [{ name, printed: observation.stderr }],
+      observation?.stop === BLOOD_PASSED
+        ? [{ name, printed: observation.stderr }]
+        : [],
+    ),
+    // The tests that ran and did not pass.
+    unusable: found.choices.flatMap(({ name, observation }) =>
+      observation === null || observation.stop === BLOOD_PASSED ? [] : [name],
     ),
     refused: found.refusals,
   }));
@@ -732,7 +737,7 @@ const bloodFor = (
         last: lastLine(run.output),
       }),
       onSome: ({ empty, failed, refused }) => ({
-        // Where Blood picked the tests, those that fail on the unchanged copy are left out, and the others can still catch.
+        // Where Blood picked the tests, those that don't pass on the unchanged copy are left out, and the others can still catch.
         passed:
           Option.contains(run.status, 0) ||
           (run === unchanged &&
@@ -2412,11 +2417,16 @@ const plantDiff = Effect.fnUntraced(function* (
       if (Result.isSuccess(found)) {
         const one = found.success;
         measured.set(test, one);
-        const { failed } = one.runner.read(one.result, one.result);
-        if (from && failed.length > 0) {
+        const leftOut = from
+          ? Option.match(bloodReport(one.result), {
+              onNone: () => [],
+              onSome: (report) => report.unusable,
+            })
+          : [];
+        if (leftOut.length > 0) {
           unusable.add(test);
           yield* stdio.err(
-            `Left out, because they fail on the unchanged copy: ${some(failed.map(({ name }) => name))}\n`,
+            `Left out, because they don't pass on the unchanged copy: ${some(leftOut)}\n`,
           );
         }
       } else if (
