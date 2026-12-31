@@ -18,7 +18,6 @@ import type { Code } from "./diff.ts";
 import type { GroupMemory } from "./memory.ts";
 import {
   MOST_TESTS,
-  Changed,
   contentOf,
   readDiff,
   reasonToSkip,
@@ -1578,8 +1577,7 @@ class Halt extends Schema.TaggedError<
 const attempt = <A>(run: () => A) =>
   Effect.try({
     try: run,
-    catch: (error) =>
-      new Halt({ message: message(error), changed: error instanceof Changed }),
+    catch: (error) => new Halt({ message: message(error) }),
   });
 
 const readSource = (file: string) =>
@@ -2143,7 +2141,15 @@ const plantDiff = Effect.fnUntraced(function* (
     binary,
     deleted,
     code,
-  } = yield* attempt(() => readDiff(root, range));
+  } = yield* readDiff(root, range).pipe(
+    Effect.mapError(
+      (error) =>
+        new Halt({
+          message: error.message,
+          changed: Predicate.isTagged(error, "Changed"),
+        }),
+    ),
+  );
   const sources = new Map<string, string>();
   const leftOut = new Map<string, Array<string>>();
   const all: Array<Generated> = [];
@@ -2237,9 +2243,9 @@ const plantDiff = Effect.fnUntraced(function* (
     const bench = yield* openBench(options, program, root, tests);
     const copied = new Map<string, Code>();
     for (const [file, read] of code) {
-      const content = contentOf(path.join(bench.snapshot, file));
-      if (content === undefined) continue; // in a folder that the copies leave out
-      if (!content.equals(read.content)) {
+      const content = yield* contentOf(path.join(bench.snapshot, file));
+      if (Option.isNone(content)) continue; // in a folder that the copies leave out
+      if (!content.value.equals(read.content)) {
         return yield* new Halt({
           message: `${file} changed while the tool copied ${root}`,
           changed: true,

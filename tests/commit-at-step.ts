@@ -10,7 +10,6 @@ const {
   STEP_LOG = "",
   STEP_CODE = "",
 } = process.env;
-const source = path.join(STEP_ROOT, "src/total.ts");
 const { spawnSync } = Bun;
 const { appendFileSync, writeFileSync } = fs;
 
@@ -18,7 +17,10 @@ let steps = 0;
 const step = (name: string) => {
   steps += 1;
   if (steps === Number(STEP)) {
-    writeFileSync(source, STEP_CODE);
+    const files: unknown = JSON.parse(STEP_CODE);
+    for (const [file, text] of Object.entries(files ?? {})) {
+      writeFileSync(path.join(STEP_ROOT, file), String(text));
+    }
     const git = ["git", "-C", STEP_ROOT, "-c", "user.name=t"];
     spawnSync([
       ...git,
@@ -48,12 +50,7 @@ const announce = <Name extends string>(
 };
 
 const inRoot = (file: unknown) => String(file).startsWith(STEP_ROOT);
-for (const name of [
-  "copyFileSync",
-  "lstatSync",
-  "readdirSync",
-  "readFileSync",
-] as const) {
+for (const name of ["copyFileSync", "readdirSync", "readFileSync"] as const) {
   announce(fs, name, inRoot);
 }
 announce(Bun, "spawnSync", () => true);

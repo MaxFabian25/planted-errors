@@ -1,8 +1,15 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { Schema } from "effect";
-import { isFile, isUnder, resolved, slashes } from "./files.ts";
+import { Effect, Option, Schema } from "effect";
+import {
+  isFile,
+  isUnder,
+  message,
+  PlantError,
+  resolved,
+  slashes,
+} from "./files.ts";
 import { isScript, loaderOf } from "./generate.ts";
 
 const gitWith = (
@@ -88,32 +95,37 @@ const binaryFiles = (numstat: string) => {
   });
 };
 
+const failure = (error: unknown) => new PlantError({ message: message(error) });
+const attempt = <A>(run: () => A) => Effect.try({ try: run, catch: failure });
+
 // The two ends of a range, as the IDs that its names lead to now. Every later call of Git gets these IDs, so a commit in
 // the meantime changes nothing. One commit alone has no newer end, because it is compared with the files.
-const endsOf = (root: string, range: string) => {
-  const ids = git(root, "rev-parse", range, "--")
-    .split("\n")
-    .filter((id) => id !== "" && id !== "--");
+const endsOf = Effect.fnUntraced(function* (root: string, range: string) {
+  const found = yield* attempt(() => git(root, "rev-parse", range, "--"));
+  const ids = found.split("\n").filter((id) => id !== "" && id !== "--");
   const [newer = ""] = ids;
   if (ids.length === 1) return { older: newer, newer: undefined };
   // The newer end comes first, and a `^` stands before the commit that the changes start from.
   const older = ids.find((id) => id.startsWith("^"));
   if (older === undefined) {
-    throw new Error(`The two ends of ${range} have no commit in common`);
+    return yield* new PlantError({
+      message: `The two ends of ${range} have no commit in common`,
+    });
   }
   return { older: older.slice(1), newer };
-};
+});
 
-// What Git stores for a file: its bytes, or for a symlink the path that it leads to. None when there is no such file.
-export const contentOf = (file: string) => {
-  try {
-    return fs.lstatSync(file).isSymbolicLink()
-      ? Buffer.from(fs.readlinkSync(file))
-      : fs.readFileSync(file);
-  } catch {
-    return undefined;
-  }
-};
+// What Git stores for a file: its bytes, or for a symlink the path that it leads to. None when it can't be read.
+export const contentOf = (file: string) =>
+  Effect.option(
+    Effect.try({
+      try: () =>
+        fs.lstatSync(file).isSymbolicLink()
+          ? Buffer.from(fs.readlinkSync(file))
+          : fs.readFileSync(file),
+      catch: failure,
+    }),
+  );
 
 // The ID that Git gives this content of a file. The one that Git expects saves a call of Git for each file that is as it
 // was committed. Git may change others before it stores them, such as their line ends.
@@ -122,15 +134,25 @@ const idOf = (
   file: string,
   content: Uint8Array,
   expected: string,
-) => {
-  const plain = createHash(expected.length === 40 ? "sha1" : "sha256")
-    .update(`blob ${String(content.length)}\0`)
-    .update(content)
-    .digest("hex");
-  return plain === expected
-    ? plain
-    : gitWith(content, root, "hash-object", "--stdin", `--path=${file}`).trim();
-};
+) =>
+  Effect.try({
+    try: () => {
+      const plain = createHash(expected.length === 40 ? "sha1" : "sha256")
+        .update(`blob ${String(content.length)}\0`)
+        .update(content)
+        .digest("hex");
+      return plain === expected
+        ? plain
+        : gitWith(
+            content,
+            root,
+            "hash-object",
+            "--stdin",
+            `--path=${file}`,
+          ).trim();
+    },
+    catch: failure,
+  });
 
 // The files of a diff with their newer mode and ID, from the output of `git diff --raw -z`.
 const changedFiles = (raw: string) => {
@@ -158,25 +180,30 @@ export class Changed extends Schema.TaggedError<
 >()("Changed", { message: Schema.String }) {}
 
 // What the diff does to the files under ROOT, which have to be those of its newer side.
-export const readDiff = (root: string, range: string) => {
+export const readDiff = Effect.fnUntraced(function* (
+  root: string,
+  range: string,
+) {
   if (range === "" || range.startsWith("-")) {
-    throw new Error(`"${range}" names no commits`);
+    return yield* new PlantError({ message: `"${range}" names no commits` });
   }
-  const { older, newer } = endsOf(root, range);
+  const { older, newer } = yield* endsOf(root, range);
   const diff = (...options: ReadonlyArray<string>) =>
-    git(
-      root,
-      "diff",
-      "--no-color",
-      "--no-ext-diff",
-      "--no-textconv",
-      "--find-renames",
-      "--relative",
-      ...options,
-      older,
-      ...(newer === undefined ? [] : [newer]),
-      "--",
-      ".",
+    attempt(() =>
+      git(
+        root,
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--find-renames",
+        "--relative",
+        ...options,
+        older,
+        ...(newer === undefined ? [] : [newer]),
+        "--",
+        ".",
+      ),
     );
   const readLines = () =>
     diff(
@@ -186,29 +213,30 @@ export const readDiff = (root: string, range: string) => {
       "--src-prefix=a/",
       "--dst-prefix=b/",
     );
-  const patch = readLines();
+  const patch = yield* readLines();
   const files = changedLines(patch);
-  const binary = binaryFiles(diff("--numstat", "-z", "--diff-filter=d"));
+  const binary = binaryFiles(yield* diff("--numstat", "-z", "--diff-filter=d"));
   const deleted: Array<string> = [];
   const code = new Map<string, Code>();
   const other: Array<string> = [];
   for (const { file, mode, id } of changedFiles(
-    diff("--raw", "-z", "--no-abbrev"),
+    yield* diff("--raw", "-z", "--no-abbrev"),
   )) {
     if (mode === "000000") deleted.push(file);
     // Git's line for a symlink is the path that it leads to, and for a submodule its commit. Neither is code.
     if (!mode.startsWith("100")) files.delete(file);
     if (!isScript(file) || !/^1[02]0/.test(mode)) continue;
-    const content = contentOf(path.join(root, file));
-    const found = content && idOf(root, file, content, id);
-    if (content === undefined || (newer !== undefined && found !== id)) {
+    const content = yield* contentOf(path.join(root, file));
+    if (Option.isNone(content)) {
       other.push(file);
-    } else if (found !== undefined) {
-      code.set(file, { content, id: found });
+      continue;
     }
+    const found = yield* idOf(root, file, content.value, id);
+    if (newer !== undefined && found !== id) other.push(file);
+    code.set(file, { content: content.value, id: found });
   }
   if (other.length > 0) {
-    throw new Changed({
+    return yield* new Changed({
       message:
         newer === undefined
           ? `These files went away while the tool read them: ${other.join(", ")}`
@@ -217,13 +245,13 @@ export const readDiff = (root: string, range: string) => {
     });
   }
   // Here the lines come from the files themselves, which can change between two reads.
-  if (newer === undefined && readLines() !== patch) {
-    throw new Changed({
+  if (newer === undefined && (yield* readLines()) !== patch) {
+    return yield* new Changed({
       message: "The files changed while the tool read them",
     });
   }
   return { files, binary, deleted, code };
-};
+});
 
 const TEST = /[._](?:test|spec)\.[cm]?[jt]sx?$/;
 const TEST_FOLDER =

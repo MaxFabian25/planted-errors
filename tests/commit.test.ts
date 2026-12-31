@@ -16,11 +16,20 @@ const AT_ONCE = 4;
 const TEST =
   'import { expect, test } from "bun:test";\nimport { total } from "./total.ts";\n' +
   'test("adds a fee", () => { expect([total(5), total(20)]).toEqual([7, 20]); });\n';
-const ONE =
-  "export const total = (n: number) => (n < 10 ? n + 2 : n);\nexport const more = 1;\n";
-// Its errors read otherwise, and stand one line further down.
-const TWO =
-  "// Another version\nexport const total = (n: number) => (10 > n ? 2 + n : n);\nexport const more = 1;\n";
+const NONE = { "src/total.ts": "", "src/limit.ts": "" };
+const ONE = {
+  "src/total.ts":
+    'import { limit } from "./limit.ts";\nexport const total = (n: number) => (n < limit - 4 ? n + 2 : n);\n',
+  "src/limit.ts": "export const limit = 10;\nexport const more = 1;\n",
+};
+// The diff holds other lines here, and the errors in them read otherwise. The test catches a 4 that became a 5 only with
+// the limit of the first version, so a mix of the two versions has results of its own.
+const TWO = {
+  "src/total.ts":
+    '// Another version\n// of this file\nimport { limit } from "./limit.ts";\nexport const total = (n: number) => (limit - 4 > n ? 2 + n : n);\n',
+  "src/limit.ts":
+    "// Higher\nexport const limit = 12;\nexport const more = 1;\n",
+};
 
 const readResults = Schema.decodeUnknownSync(
   Schema.fromJsonString(
@@ -61,16 +70,17 @@ const git = (root: string, ...args: ReadonlyArray<string>) => {
   return done.stdout.toString().trim();
 };
 
-const commit = (root: string, code: string) => {
-  fs.writeFileSync(path.join(root, "src/total.ts"), code);
+const commit = (root: string, code: typeof NONE) => {
+  for (const [file, text] of Object.entries(code)) {
+    fs.writeFileSync(path.join(root, file), text);
+  }
   git(root, "add", "-A");
   git(root, "commit", "-q", "-m", "a change");
-  return git(root, "rev-parse", "HEAD:src/total.ts");
 };
 
 // Runs the tool on a repository with these versions of the code, and commits TWO right before the step.
 const runWith = async (
-  versions: ReadonlyArray<string>,
+  versions: ReadonlyArray<typeof NONE>,
   range: string,
   step: number,
 ) => {
@@ -91,7 +101,6 @@ const runWith = async (
       ...UNPROTECTED,
       "--diff",
       range,
-      "--limit=3",
       "--results=results.json",
     ],
     {
@@ -101,7 +110,7 @@ const runWith = async (
         STEP: String(step),
         STEP_ROOT: root,
         STEP_LOG: log,
-        STEP_CODE: TWO,
+        STEP_CODE: JSON.stringify(TWO),
       },
       stdout: "pipe",
       stderr: "pipe",
@@ -126,21 +135,27 @@ for (const range of ["HEAD~1..HEAD", "HEAD~1"]) {
   test(`--diff ${range} names the code that it tested, whenever another program commits`, async () => {
     // Runs that nobody disturbs say what is right for each version, and for both sets of lines that TWO can have.
     const calm = await Promise.all([
-      runWith(["", ONE], range, 0),
-      runWith(["", ONE, TWO], range, 0),
-      runWith(["", TWO], range, 0),
+      runWith([NONE, ONE], range, 0),
+      runWith([NONE, ONE, TWO], range, 0),
+      runWith([NONE, TWO], range, 0),
     ]);
     const right = calm.map(({ results }) => results);
     expect(new Set(right.map((one) => JSON.stringify(one))).size).toBe(3);
 
-    const steps = calm[0].steps.length;
+    // The first program that the tool only starts, without waiting, belongs to the unchanged copy, and the second at most
+    // to the first planted error. Later commits meet nothing new.
+    const starts = calm[0].steps.flatMap((name, at) =>
+      name === "spawn" ? at + 1 : [],
+    );
+    const steps = starts[1] ?? 0;
+    expect(steps).toBeGreaterThan(0);
     const tested = new Set<string>();
     let next = 1;
     const work = async () => {
       while (next <= steps) {
         const step = next;
         next += 1;
-        const { results, said } = await runWith(["", ONE], range, step);
+        const { results, said } = await runWith([NONE, ONE], range, step);
         expect(right, `step ${String(step)}: ${said}`).toContainEqual(results);
         tested.add(results?.files["src/total.ts"] ?? "");
       }

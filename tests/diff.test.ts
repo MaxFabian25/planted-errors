@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Schema } from "effect";
+import { Effect, Schema } from "effect";
 import {
   changedLines,
   readDiff,
@@ -64,7 +64,7 @@ const plant = (...args: ReadonlyArray<string>) => {
 
 const lines = (range: string) =>
   Object.fromEntries(
-    [...readDiff(root, range).files].map(([file, change]) => [
+    [...Effect.runSync(readDiff(root, range)).files].map(([file, change]) => [
       file,
       [...change.lines],
     ]),
@@ -150,7 +150,9 @@ describe("the changed lines of a diff", () => {
     commit({});
     commit({ "a.ts": "1\n", "app/b.ts": "1\n" });
     expect([
-      ...readDiff(path.join(root, "app"), "HEAD~1..HEAD").files.keys(),
+      ...Effect.runSync(
+        readDiff(path.join(root, "app"), "HEAD~1..HEAD"),
+      ).files.keys(),
     ]).toEqual(["b.ts"]);
   });
 
