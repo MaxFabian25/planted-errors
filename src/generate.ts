@@ -1,5 +1,6 @@
 import { parse } from "@babel/parser";
 import type * as Ast from "@babel/types";
+import { errorsInBlood, isBlood, isBloodCode } from "./blood.ts";
 
 // One error that the tool chose itself: `text` takes the place of the source between `start` and `end`.
 export const KINDS = [
@@ -17,6 +18,11 @@ export const KINDS = [
 ] as const;
 export type Kind = (typeof KINDS)[number];
 
+interface Span {
+  readonly start: number;
+  readonly end: number;
+}
+
 export interface Generated {
   readonly file: string;
   readonly line: number;
@@ -29,13 +35,16 @@ export interface Generated {
   readonly says: string;
   // Stays the same when lines above are added or removed, so that a later run picks the same errors.
   readonly key: string;
+  // For Blood, a value that the code works out when it gets to the error. None where Blood allows no mark.
+  readonly probe?: Span | undefined;
 }
 
 const SCRIPT = /\.[cm]?[jt]sx?$/;
 const DECLARATIONS = /\.d\.[cm]?ts$/;
-// Whether the tool can read a file's code.
 export const isScript = (file: string) =>
   SCRIPT.test(file) && !DECLARATIONS.test(file);
+// Whether the tool can read a file's code.
+export const isReadable = (file: string) => isScript(file) || isBloodCode(file);
 
 const SWAPS: Readonly<Record<string, string>> = {
   "===": "!==",
@@ -164,9 +173,11 @@ const mark = (reached: string) =>
 // The source with the error in it. Code that runs the planted place leaves a file at `reached`, when that is given.
 export const plantedText = (
   source: string,
-  { start, end, text }: Generated,
+  { file, start, end, text }: Generated,
   reached?: string,
 ) => {
+  // Blood code may write no file, so another run finds out whether a test gets there.
+  if (isBlood(file)) return source.slice(0, start) + text + source.slice(end);
   const isStatement = text === "";
   const marked =
     reached === undefined
@@ -185,6 +196,7 @@ export const errorsIn = (
   source: string,
   lines: ReadonlySet<number>,
 ): ReadonlyArray<Generated> => {
+  if (isBlood(file)) return errorsInBlood(file, source, lines);
   const { program } = parse(source, {
     sourceType: "unambiguous",
     allowReturnOutsideFunction: true,
@@ -361,6 +373,7 @@ export const loaderOf = (file: string) =>
   file.endsWith("x") ? "tsx" : /\.[cm]?ts$/.test(file) ? "ts" : "jsx";
 
 const compiled = (file: string, code: string) => {
+  if (isBlood(file)) return code;
   try {
     return new Bun.Transpiler({
       loader: loaderOf(file),

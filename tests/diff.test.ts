@@ -172,8 +172,11 @@ test("tests, generated files and other languages get no errors", () => {
     ["src/a.test.ts", "", "tests"],
     ["tests/helper.ts", "", "tests"],
     ["dist/a.mjs", generated, "generated"],
-    ["a.py", "", "no JavaScript or TypeScript"],
-    ["a.d.ts", "", "no JavaScript or TypeScript"],
+    ["a.py", "", "no code in JavaScript, TypeScript or Blood"],
+    ["a.d.ts", "", "no code in JavaScript, TypeScript or Blood"],
+    ["a/package.blood", "", "no code in JavaScript, TypeScript or Blood"],
+    ["a.blood", "", undefined],
+    ["a_tests.blood", "", "tests"],
   ] as const) {
     expect([file, reasonToSkip(file, source)]).toEqual([file, reason]);
   }
@@ -261,7 +264,7 @@ describe("a run on a diff", () => {
       "src/total.ts is tested with src/total.test.ts\n",
     );
     expect(run.error).toContain(
-      "Nothing planted in 1 file with no JavaScript or TypeScript: README.md\n",
+      "Nothing planted in 1 file with no code in JavaScript, TypeScript or Blood: README.md\n",
     );
     expect(run.error).toMatch(
       /^Planting 7 of the 7 errors that the changed lines in 1 file can hold\. That takes up to about \d+\.\d s\.$/m,

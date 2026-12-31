@@ -2,7 +2,28 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Schema } from "effect";
 import { splitLines } from "../src/stdio.ts";
+
+const readResults = Schema.decodeSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      possible: Schema.Int,
+      files: Schema.Record(Schema.String, Schema.String),
+      errors: Schema.Array(
+        Schema.Struct({
+          file: Schema.String,
+          line: Schema.Int,
+          kind: Schema.String,
+          says: Schema.String,
+          outcome: Schema.String,
+          tests: Schema.Array(Schema.String),
+        }),
+      ),
+    }),
+  ),
+  { onExcessProperty: "error" },
+);
 
 const REPO = path.resolve(import.meta.dirname, "..");
 // These tests need the real compiler, which CI's Blood job installs.
@@ -249,4 +270,218 @@ test "a free page stays free" (seed: u64, mut t: std.Tape) {
     expect([status, lines]).toEqual([2, []]);
     expect(error).toContain("no blood on PATH runs the test");
   });
+});
+
+const WORKSPACE = {
+  "workspace.blood": 'Workspace { members: ["shop", "till"] }\n',
+  "shop/package.blood": 'Package { name: "shop" }\n',
+  "shop/src/price.blood": `namespace shop.price
+
+pub fn is_free(cents: u64) -> bool { false }
+
+pub fn is_cheap(cents: u64, is_member: bool) -> bool { false }
+
+pub fn is_odd(cents: u64) -> bool { false }
+
+pub fn name(cents: u64) -> str { "" }
+`,
+  "shop/src/price_tests.blood": `namespace shop.price
+
+test "nothing is free" { assert is_free(0) }
+
+test "a member pays 5 at most" { assert is_cheap(5, true) }
+`,
+  "till/package.blood":
+    'Package { name: "till", deps: [Dep { name: "shop", source: .Path { path: "../shop" } }] }\n',
+  "till/src/sum.blood": `namespace till.sum
+
+pub fn is_open(cents: u64) -> bool { false }
+`,
+  "till/src/sum_tests.blood": `namespace till.sum
+
+test "a sum is open" { assert is_open(1) }
+
+test "always fails" { assert is_open(0) }
+`,
+};
+const CHANGED = {
+  "shop/src/price.blood": `namespace shop.price
+
+pub fn is_free(cents: u64) -> bool { cents == 0 }
+
+pub fn is_cheap(cents: u64, is_member: bool) -> bool { cents < 9 && is_member }
+
+pub fn is_odd(cents: u64) -> bool { cents % 2 != 0 }
+
+pub fn name(cents: u64) -> str { "" }
+`,
+};
+
+describe("errors that the tool chooses in Blood code", () => {
+  const write = (files: Readonly<Record<string, string>>) => {
+    for (const [file, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      fs.writeFileSync(path.join(root, file), text);
+    }
+  };
+  const git = (...args: ReadonlyArray<string>) => {
+    const done = Bun.spawnSync(
+      ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", ...args],
+      { cwd: root, stdout: "pipe", stderr: "pipe" },
+    );
+    if (done.exitCode !== 0) throw new Error(done.stderr.toString());
+    return done.stdout.toString().trim();
+  };
+  const commit = (files: Readonly<Record<string, string>>) => {
+    write(files);
+    git("add", "-A");
+    git("commit", "-q", "-m", "a change");
+  };
+  // Runs the tool from the repository's folder, where Blood finds no package.
+  const plantDiff = (...args: ReadonlyArray<string>) => {
+    const results = path.join(home, "results.json");
+    const done = Bun.spawnSync(
+      [
+        process.execPath,
+        "--no-env-file",
+        path.join(REPO, "src/plant.ts"),
+        "--diff",
+        "HEAD~1...HEAD",
+        `--results=${results}`,
+        ...args,
+      ],
+      { cwd: root, stdout: "pipe", stderr: "pipe" },
+    );
+    return {
+      lines: splitLines(done.stdout.toString()),
+      error: done.stderr.toString(),
+      results: readResults(fs.readFileSync(results, "utf8")),
+    };
+  };
+
+  beforeEach(() => {
+    root = path.join(home, "repository");
+    fs.mkdirSync(root);
+    git("init", "-q");
+  });
+
+  bloodTest(
+    "each one is caught, missed or not reached by the tests that Blood picks",
+    () => {
+      write({ "notes.md": "x\n" });
+      commit(
+        Object.fromEntries(
+          Object.entries(WORKSPACE).map(([file, text]) => [
+            `apps/${file}`,
+            text,
+          ]),
+        ),
+      );
+      commit({ "apps/shop/src/price.blood": CHANGED["shop/src/price.blood"] });
+      const { lines, error, results } = plantDiff();
+      expect(error).toContain(
+        "The tests of Blood code get to 2 of the 3 errors that its changed lines can hold.",
+      );
+      expect(lines.slice(0, 2)).toEqual([
+        "MISSED apps/shop/src/price.blood:5: `cents < 9 && is_member` became `cents < 9 || is_member`",
+        "NOT REACHED apps/shop/src/price.blood:7: `cents % 2 != 0` became `cents % 2 == 0`",
+      ]);
+      expect(lines[2]).toStartWith("Score: 1 of 3 errors caught (33%)");
+      expect(
+        Object.fromEntries(
+          results.errors.map(({ kind, says, outcome }) => [
+            says.split("`")[1],
+            [kind, outcome],
+          ]),
+        ),
+      ).toEqual({
+        "cents == 0": ["equality", "caught"],
+        "cents < 9 && is_member": ["logic", "missed"],
+        "cents % 2 != 0": ["equality", "not-reached"],
+      });
+      expect(results.errors[0]?.tests.toSorted()).toEqual([
+        "shop.price.a member pays 5 at most",
+        "shop.price.nothing is free",
+      ]);
+      expect(results.files).toEqual({
+        "apps/shop/src/price.blood": git(
+          "rev-parse",
+          "HEAD:apps/shop/src/price.blood",
+        ),
+      });
+    },
+  );
+
+  bloodTest(
+    "a test that fails without an error is left out, and the others still catch",
+    () => {
+      commit(WORKSPACE);
+      commit({
+        "till/src/sum.blood": `namespace till.sum
+
+pub fn is_open(cents: u64) -> bool { cents != 0 }
+
+pub fn is_shut(cents: u64) -> bool { cents == 0 }
+`,
+      });
+      const { lines, error } = plantDiff();
+      expect(error).toContain(
+        "Left out, because they fail on the unchanged copy: till.sum.always fails",
+      );
+      expect(lines[0]).toBe(
+        "UNCLEAR till/src/sum.blood:5: `cents == 0` became `cents != 0`",
+      );
+      expect(lines[1]).toStartWith("Score: 1 of 2 errors caught (50%)");
+    },
+  );
+
+  bloodTest("code that no test reaches is not reached, without a run", () => {
+    commit({
+      "package.blood": 'Package { name: "lone" }\n',
+      "lone.blood": "namespace lone\n",
+    });
+    commit({
+      "lone.blood":
+        "namespace lone\n\npub fn is_one(n: u64) -> bool { n == 1 }\n",
+    });
+    expect(plantDiff().results.errors.map(({ outcome }) => outcome)).toEqual([
+      "not-reached",
+    ]);
+  });
+
+  bloodTest(
+    "the errors that a test gets to come first, and a guard that no test holds is unclear",
+    () => {
+      commit({
+        "package.blood": 'Package { name: "lone" }\n',
+        "lone.blood": "namespace lone\n",
+        "lone_tests.blood":
+          'namespace lone\n\ntest "one" { assert is_one(1) }\n\ntest "both kinds" { assert kind(1, true) > 0 }\n',
+      });
+      const unseen = Array.from(
+        { length: 9 },
+        (_, at) =>
+          `pub fn no_${String(at)}(n: u64) -> bool { n == ${String(at)} }\n`,
+      );
+      commit({
+        "lone.blood": `namespace lone
+
+${unseen.join("\n")}
+pub fn is_one(n: u64) -> bool { n == 1 }
+
+pub fn kind(n: u64, b: bool) -> u64 { match n { 1 if b => 1, _ => 2 } }
+`,
+      });
+      const { results, error } = plantDiff("--limit=3");
+      expect(error).not.toContain("can't tell");
+      expect(results.possible).toBe(11);
+      expect(
+        results.errors.map(({ kind, outcome }) => `${kind} ${outcome}`).sort(),
+      ).toEqual([
+        "condition unclear",
+        "equality caught",
+        "equality not-reached",
+      ]);
+    },
+  );
 });

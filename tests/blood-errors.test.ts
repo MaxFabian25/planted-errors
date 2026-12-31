@@ -1,0 +1,167 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+  bloodManifest,
+  errorsInBlood,
+  markedSources,
+  marksIn,
+} from "../src/blood.ts";
+import { pick, plantedText } from "../src/generate.ts";
+
+const every = (source: string) =>
+  new Set(source.split("\n").map((_, index) => index + 1));
+const errors = (source: string) =>
+  errorsInBlood("a.blood", source, every(source));
+
+// What each error makes of the code, sorted.
+const planted = (source: string) =>
+  errors(source)
+    .map((error) => plantedText(source, error))
+    .sort();
+
+describe("the errors for Blood code", () => {
+  for (const [source, ...expected] of [
+    ["let f = a == b", "let f = a != b"],
+    ["let f = a.b != c.d()", "let f = a.b == c.d()"],
+    ["let f = a && b", "let f = a || b"],
+    ["let f = a || b", "let f = a && b"],
+    ["let f = !a.b(c)", "let f = a.b(c)"],
+    ["if a { b }", "if !(a) { b }"],
+    ["if a < b { c } else { d }", "if !(a < b) { c } else { d }"],
+    ["if x is .None { a }", "if !(x is .None) { a }"],
+    ["if x is .Some(_) { a }", "if !(x is .Some(_)) { a }"],
+    ["match x { n if a => 1, _ => 2 }", "match x { n if !(a) => 1, _ => 2 }"],
+    // Turning the comparison round and negating the condition are the same error.
+    ["if a == b { c }", "if a != b { c }"],
+    ["if !a { c }", "if a { c }"],
+    ["if a && b { c }", "if !(a && b) { c }", "if a || b { c }"],
+    // The name `v` holds only where the whole condition does.
+    ["if x is .Some(v) && v { c }"],
+    ["if x is .Quota { reset } { c }"],
+    [
+      "if x is .Quota { reset } && a == reset { c }",
+      "if x is .Quota { reset } && a != reset { c }",
+    ],
+    ["if x is .Quota { .. } { c }", "if !(x is .Quota { .. }) { c }"],
+    // A loop that never ends would only run into the time limit.
+    ["while a && b != c { d }"],
+    // A closure without parameters.
+    ["let f = || a"],
+    ["let f = a <= b"],
+  ] as const) {
+    test(source, () => {
+      expect(planted(source)).toEqual([...expected]);
+    });
+  }
+
+  for (const [what, source] of [
+    ["a comment", "// if a == b && !c"],
+    ["text", 'let f = "a == b \\" && !c"'],
+    ["code inside a text", 'let f = "a ${g("}") == b} c"'],
+    ["raw text", 'let f = r#"a " == b"#'],
+    ["a block of text", 'let f = """\n  a "" == b\n  """'],
+    ["a character", "let f = ['!', '\\'', '\"', '&']"],
+    ["a test beside the code", 'test "says {" { assert a == b }'],
+  ] as const) {
+    test(`${what} holds none, and what follows it does`, () => {
+      expect(
+        errors(`${source}\nlet g = c == d\n`).map(({ says }) => says),
+      ).toEqual(["`c == d` became `c != d`"]);
+    });
+  }
+
+  test("a changed line has errors, and the others have none", () => {
+    const source = "let a = b == c\nlet d = e == f\n";
+    expect(
+      errorsInBlood("a.blood", source, new Set([2])).map(({ line }) => line),
+    ).toEqual([2]);
+  });
+
+  test("a long condition is shown around the place that changed", () => {
+    const long = "a_name_that_is_long(with, arguments)";
+    const [first] = errors(`let f = ${long} && ${long} && b\n`);
+    expect(first?.says).toBe(
+      "`…ame_that_is_long(with, arguments) && a_name_that_is_long(with, argumen…` became `…ame_that_is_long(with, arguments) || a_name_that_is_long(with, argumen…`",
+    );
+  });
+
+  test("code that the tool can't read stops it", () => {
+    expect(() => errors("if a { b")).toThrow("the brackets don't match");
+    expect(() => errors('let a = "b')).toThrow("a string has no end");
+  });
+
+  test("a mark stands around a bool at each error", () => {
+    const marked = (source: string) =>
+      markedSources(new Map([["a.blood", source]]), errors(source)).get(
+        "a.blood",
+      );
+    const mark = (at: number, value: string) =>
+      `({ dbg("planted-error:${String(at)};")\n${value} })`;
+    expect(marked("return a.b == c")).toBe(`return ${mark(0, "a.b == c")}`);
+    expect(marked("let f = A { a: b == c, d }")).toBe(
+      `let f = A { a: ${mark(0, "b == c")}, d }`,
+    );
+    expect(marked("let f = a == .B { c: 1 } || d")).toBe(
+      `let f = ${mark(0, mark(1, "a == .B { c: 1 }"))} || d`,
+    );
+    expect(marked("if a && !b { c }")).toBe(
+      `if ${mark(0, `${mark(1, "a")} && ${mark(2, "!b")}`)} { c }`,
+    );
+    // Blood allows no code with effects there.
+    expect(marked("match a { b if !c => 1 }")).toBeUndefined();
+  });
+
+  test("the marks that a run printed are read", () => {
+    expect(
+      marksIn('a.blood:1: \\"planted-error:12;\\"\\nplanted-error:3;'),
+    ).toEqual(new Set([12, 3]));
+  });
+
+  test("the tool picks each error once and in the same order", () => {
+    const source = "let f = a == b && !c\nlet g = d != e\n";
+    const picked = pick(errors(source), new Map([["a.blood", source]]), 9);
+    expect(picked).toHaveLength(4);
+    // One for each line before a line gets a second one.
+    expect(new Set(picked.slice(0, 2).map(({ line }) => line)).size).toBe(2);
+    expect(pick(errors(source), new Map([["a.blood", source]]), 9)).toEqual(
+      picked,
+    );
+  });
+});
+
+describe("what Blood loads for a file", () => {
+  let root = "";
+  beforeEach(() => {
+    root = fs.realpathSync(
+      fs.mkdtempSync(path.join(os.tmpdir(), "plant-manifest-")),
+    );
+    for (const [file, text] of Object.entries({
+      "workspace.blood": 'Workspace { members: ["one", "lib/two"] }',
+      "one/package.blood": "",
+      "lib/two/package.blood": "",
+      "alone/package.blood": "",
+      "other/a.blood": "",
+    })) {
+      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      fs.writeFileSync(path.join(root, file), text);
+    }
+  });
+  afterEach(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  for (const [file, manifest] of [
+    ["one/src/a.blood", "workspace.blood"],
+    ["lib/two/a.blood", "workspace.blood"],
+    ["alone/src/a.blood", "alone/package.blood"],
+    ["other/a.blood", undefined],
+  ] as const) {
+    test(`${file} belongs to ${manifest ?? "nothing"}`, () => {
+      expect(bloodManifest(root, path.join(root, file))).toBe(
+        manifest && path.join(root, manifest),
+      );
+    });
+  }
+});
