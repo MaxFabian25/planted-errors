@@ -189,10 +189,18 @@ export const errorsInBlood = (
   const arms = new Set<number>();
   const hasArrow = (at: number) =>
     textAt(at) === "{" && atTop(at + 1, pairs.get(at) ?? at).includes("=>");
+  const keywordAt = (at: number, word: string) =>
+    textAt(at) === word && !/^[.#]$/.test(textAt(at - 1));
   // The `{` of the arms of the `match` at `at`.
   const armsOf = (at: number) => {
     let here = at + 1;
-    while (here < tokens.length && !hasArrow(here)) {
+    let nested = 0;
+    while (here < tokens.length) {
+      if (keywordAt(here, "match")) nested += 1;
+      if (hasArrow(here) && !keywordAt(here - 1, "catch")) {
+        if (nested === 0) break;
+        nested -= 1;
+      }
       const end = pairs.get(here) ?? here;
       if (end < here) break;
       here = end + 1;
@@ -220,17 +228,20 @@ export const errorsInBlood = (
     }
     return here;
   };
-  // The last token of the condition in `[x for x in xs if a]`, or none when the `if` at `at` is another one. Only this `if`
-  // stands right in a `[` and after a finished value. It has no body, so all up to the `]` is its condition.
+  // A list can also hold an `if` on a new line. A filter follows the comprehension's `for`.
   const endOfFilter = (at: number) => {
     const before = textAt(at - 1);
     const endsValue =
       /^b?r#+"/.test(before) || /[\p{L}\p{N}_)\]}"'?]$/u.test(before);
     if (!endsValue || ENDS.has(before)) return undefined;
     let here = at - 1;
+    let hasFor = false;
     while (here >= 0) {
       const other = pairs.get(here) ?? here;
-      if (other > here) return textAt(here) === "[" ? other - 1 : undefined;
+      if (other > here) {
+        return hasFor && textAt(here) === "[" ? other - 1 : undefined;
+      }
+      if (keywordAt(here, "for")) hasFor = true;
       here = other - 1;
     }
     return undefined;

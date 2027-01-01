@@ -66,6 +66,15 @@ describe("the errors for Blood code", () => {
       "let f = [x for x in y if a(x) == b]",
       "let f = [x for x in y if a(x) != b]",
     ],
+    [
+      "let f = [x for x in y\n if a { b }]",
+      "let f = [x for x in y\n if !(a { b })]",
+    ],
+    // Without a `for`, the `if` on a new line is the next entry of a list.
+    [
+      "let f = [a\n if b { a } else { false }]",
+      "let f = [a\n if !(b) { a } else { false }]",
+    ],
     // Blocks and closures in the condition belong to it, whatever follows them.
     [
       "let f = [x for x in xs if ys.any { y => y == x }]",
@@ -213,6 +222,19 @@ describe("the errors for Blood code", () => {
     expect(marked("if !a { b.each { c => c } }")).toBe(
       `if ${mark(0, "!a")} { b.each { c => c } }`,
     );
+    // The arms of an inner `match` or `catch` aren't those of the outer `match`.
+    for (const inner of [
+      "match a { true => a, _ => b }",
+      "try { if a { fail Choice.second }; b } catch { _ => b }",
+    ]) {
+      const source = `match ${inner} &&\n!b { true => b, _ => a }`;
+      expect(
+        markedSources(
+          new Map([["a.blood", source]]),
+          errors(source, new Set([2])),
+        ).get("a.blood"),
+      ).toBe(`match ${inner} &&\n${mark(0, "!b")} { true => b, _ => a }`);
+    }
     // Blood allows no code with effects there.
     expect(marked("match a { b if !c => 1 }")).toBeUndefined();
   });
