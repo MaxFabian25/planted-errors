@@ -58,6 +58,8 @@ describe("the errors for Blood code", () => {
     ["if x is .Quota { .. } { c }", "if !(x is .Quota { .. }) { c }"],
     // A loop that never ends would only run into the time limit.
     ["while a && b != c { d }"],
+    ["while { let a = b; a == c } { d }"],
+    ["while a == try { b } catch { c => d } { e }"],
     // The bracket ends the condition of a comprehension.
     ["let f = [x for x in y if a]", "let f = [x for x in y if !(a)]"],
     [
@@ -92,10 +94,7 @@ describe("the errors for Blood code", () => {
       "if !(a > if b { c } else { d }) { e }",
       "if a > if !(b) { c } else { d } { e }",
     ],
-    [
-      "if a > match b { c => d } { e }",
-      "if !(a > match b { c => d }) { e }",
-    ],
+    ["if a > match b { c => d } { e }", "if !(a > match b { c => d }) { e }"],
     // A closure without parameters.
     ["let f = || a"],
     ["let f = a <= b"],
@@ -170,9 +169,7 @@ describe("the errors for Blood code", () => {
       `let f = ${mark(0, "!a.map { b => b }.has(c)")}`,
     );
     // So do all branches of an `if` or a `match` that gives a value.
-    expect(
-      marked("if a != if b { c } else if d { e } else { f } { g }"),
-    ).toBe(
+    expect(marked("if a != if b { c } else if d { e } else { f } { g }")).toBe(
       `if ${mark(0, `a != if ${mark(1, "b")} { c } else if ${mark(2, "d")} { e } else { f }`)} { g }`,
     );
     expect(marked("let f = a == match b { c => d }")).toBe(

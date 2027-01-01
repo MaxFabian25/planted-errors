@@ -180,6 +180,16 @@ export const errorsInBlood = (
     }
     return here;
   };
+  // Whether a value can end with the token at `at`. A `{` after any other token starts a value and no body.
+  const endsValue = (at: number) => {
+    const text = textAt(at);
+    return (
+      /[\p{L}\p{N}_)\]}"'?]$/u.test(text) &&
+      !ENDS.has(text) &&
+      !JOINS.has(text) &&
+      text !== "try"
+    );
+  };
   // Whether a `{` belongs to a value such as `.Other { code: 1 }` and opens no body.
   const isValue = (at: number) =>
     /^\p{Lu}/u.test(textAt(at - 1)) &&
@@ -205,7 +215,10 @@ export const errorsInBlood = (
     while (here + 1 < tokens.length) {
       const next = textAt(here + 1);
       if (
-        (next === "{" && !isValue(here + 1) && !isClosure(here + 1)) ||
+        (next === "{" &&
+          endsValue(here) &&
+          !isValue(here + 1) &&
+          !isClosure(here + 1)) ||
         /^[)\]}]$/.test(next) ||
         ENDS.has(next) ||
         stops.has(next) ||
@@ -220,10 +233,7 @@ export const errorsInBlood = (
   // The last token of the condition in `[x for x in xs if a]`, or none when the `if` at `at` is another one. Only this `if`
   // stands right in a `[` and after a finished value. It has no body, so all up to the `]` is its condition.
   const endOfFilter = (at: number) => {
-    const before = textAt(at - 1);
-    if (ENDS.has(before) || !/[\p{L}\p{N}_)\]}"'?]$/u.test(before)) {
-      return undefined;
-    }
+    if (!endsValue(at - 1)) return undefined;
     let here = at - 1;
     for (;;) {
       const other = pairs.get(here);
@@ -243,9 +253,10 @@ export const errorsInBlood = (
       if (close !== undefined && close <= here) break;
       if (
         textAt(here + 1) === "{" &&
+        endsValue(here) &&
         !(
           close !== undefined &&
-          /^(?:\p{Lu}|catch$)/u.test(textAt(here)) &&
+          /^\p{Lu}/u.test(textAt(here)) &&
           /^(?:\{|&&|\|\||=>)$/.test(textAt(close + 1))
         )
       ) {
