@@ -1185,11 +1185,12 @@ const copyEntry = (
 const PACKAGE_STORES = new Set([".bun", ".pnpm"]);
 
 // Whether a folder, as a path from ROOT, holds files of installed packages. Installers replace such a file and don't
-// rewrite it.
+// rewrite it. The files straight in node_modules belong to no package and can be caches.
 const holdsPackages = (folder: string) => {
   const names = folder.split(path.sep);
   return (
     names.includes("node_modules") &&
+    names.at(-1) !== "node_modules" &&
     names.every(
       (name, index) =>
         names[index - 1] !== "node_modules" ||
@@ -1252,7 +1253,7 @@ const copyTree = Effect.fnUntraced(function* (
                 );
                 linked = true;
               } catch {
-                // Another file system refuses every link, so the rest is copied without a try.
+                // Mostly the temporary folder is on another disk, where every link is refused. So copy the rest.
                 canLink = false;
               }
             }
@@ -1282,7 +1283,7 @@ export interface CowState {
 const cloneFolder = (from: string, to: string) =>
   Effect.try({
     try: () => {
-      const { symbols } = dlopen("libSystem.B.dylib", {
+      const { symbols } = dlopen("/usr/lib/libSystem.B.dylib", {
         clonefile: { args: ["ptr", "ptr", "u32"], returns: "i32" },
       });
       const cString = (file: string) => Buffer.from(`${file}\0`);

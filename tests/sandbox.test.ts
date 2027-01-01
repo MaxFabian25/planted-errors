@@ -533,6 +533,7 @@ describe("the packages in a copy", () => {
     "node_modules/.pnpm/deep@1.0.0/node_modules/deep/index.js",
   ];
   const CACHES = [
+    "node_modules/.tsbuildinfo",
     "node_modules/.cache/state",
     "node_modules/dep/node_modules/.vite/state",
   ];
@@ -559,7 +560,7 @@ describe("the packages in a copy", () => {
     const run = plant(
       `  const names = (file: string) => fs.statSync(${JSON.stringify(root)} + "/" + file).nlink;
   expect(${JSON.stringify(PACKAGES)}.map(names)).toEqual([${names}, ${names}, ${names}]);
-  expect(["value.ts", ...${JSON.stringify(CACHES)}].map(names)).toEqual([1, 1, 1]);
+  expect(["value.ts", ...${JSON.stringify(CACHES)}].map(names)).toEqual([1, 1, 1, 1]);
   for (const file of ${JSON.stringify(files)}) {
     expect(fs.readFileSync(file, "utf8")).toBe("original");
     fs.appendFileSync(file, " changed");
