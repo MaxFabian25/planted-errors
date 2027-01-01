@@ -61,7 +61,7 @@
     "@effect/vitest": "4.2.2",
     "@types/bun": "1.5.0",
     "effect": "4.2.2",
-    "effect-config": "github:MaxFabian25/effect-config#941495c582b82a35699dda8dfcf6b1ff7979bc64",
+    "effect-config": "github:MaxFabian25/effect-config#728e515f99f0952fb86e4cf44bb5566b23a476b3",
     "vite-plus": "1.12.0"
   },
   "overrides": {
