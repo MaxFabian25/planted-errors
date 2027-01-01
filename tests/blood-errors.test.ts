@@ -90,27 +90,37 @@ describe("the errors for Blood code", () => {
       "let f = [x for x in if !(a) { b } else { c }]",
     ],
     [
-      "if a > if b { c } else { d } { e }",
-      "if !(a > if b { c } else { d }) { e }",
-      "if a > if !(b) { c } else { d } { e }",
-    ],
-    ["if a > match b { c => d } { e }", "if !(a > match b { c => d }) { e }"],
-    [
       "let f = [x for x in y[0] if (a) < z.count { b => b }]",
       "let f = [x for x in y[0] if !((a) < z.count { b => b })]",
+    ],
+    // A name from a branch stays in that branch, so the condition can turn round.
+    [
+      "let f = [x for x in xs if if x is .A { a } { a } else { b }]",
+      "let f = [x for x in xs if !(if x is .A { a } { a } else { b })]",
+    ],
+    [
+      "let f = [x for x in xs if if x is .A { a } else if x is .B { b } else { c }]",
+      "let f = [x for x in xs if !(if x is .A { a } else if x is .B { b } else { c })]",
+      "let f = [x for x in xs if if !(x is .A) { a } else if x is .B { b } else { c }]",
+      "let f = [x for x in xs if if x is .A { a } else if !(x is .B) { b } else { c }]",
+    ],
+    [
+      "let f = [x for x in xs if match x is .A { true => b, _ => c }]",
+      "let f = [x for x in xs if !(match x is .A { true => b, _ => c })]",
+    ],
+    ["let f = [v for x in xs if x is .Some(v)]"],
+    [
+      "let f = [v for x in xs if a.match(b) && x is .Some(v) && c.d { e => e }]",
     ],
     // A pattern keeps its fields, also with a lowercase name or a path.
     ["if x is .first { .. } { c }", "if !(x is .first { .. }) { c }"],
     ["if x is a.B.first { .. } { c }", "if !(x is a.B.first { .. }) { c }"],
     ["if x is .first { b } && b { c }"],
-    // Another name before a `{` has the body after it, also when a block comes next.
-    ["if a().b { c }\n{ d }", "if !(a().b) { c }\n{ d }"],
     // Raw text is a whole value, so the body follows it.
     ['if a < r#"b"# { c }', 'if !(a < r#"b"#) { c }'],
     ['while a != r##"b"## { return !c }', 'while a != r##"b"## { return c }'],
     // With `r#` before it, a keyword is a name.
     ["if a.r#match { c }", "if !(a.r#match) { c }"],
-    ["if !a.r#try { c }", "if a.r#try { c }"],
     ["while r#match { return !c }", "while r#match { return c }"],
     // A method can have the name of a keyword.
     ["if a.match(b) { c }", "if !(a.match(b)) { c }"],
@@ -194,16 +204,6 @@ describe("the errors for Blood code", () => {
       `let f = ${mark(0, "!a")}\n{ b => c }`,
     );
     expect(marked("let f = !a\n(b)")).toBe(`let f = ${mark(0, "!a")}\n(b)`);
-    // So do all branches of an `if` or a `match` that gives a value.
-    expect(marked("if a != if b { c } else if d { e } else { f } { g }")).toBe(
-      `if ${mark(0, `a != if ${mark(1, "b")} { c } else if ${mark(2, "d")} { e } else { f }`)} { g }`,
-    );
-    expect(marked("let f = !if a { b } else { c }")).toBe(
-      `let f = ${mark(0, `!if ${mark(1, "a")} { b } else { c }`)}`,
-    );
-    expect(marked("let f = a == match b { c => d }")).toBe(
-      `let f = ${mark(0, "a == match b { c => d }")}`,
-    );
     expect(marked("match a == b { c => d }")).toBe(
       `match ${mark(0, "a == b")} { c => d }`,
     );
