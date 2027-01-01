@@ -99,6 +99,19 @@ describe("the errors for Blood code", () => {
       "let f = [x for x in y[0] if (a) < z.count { b => b }]",
       "let f = [x for x in y[0] if !((a) < z.count { b => b })]",
     ],
+    // A pattern keeps its fields, also with a lowercase name or a path.
+    ["if x is .first { .. } { c }", "if !(x is .first { .. }) { c }"],
+    ["if x is a.B.first { .. } { c }", "if !(x is a.B.first { .. }) { c }"],
+    ["if x is .first { b } && b { c }"],
+    // Another name before a `{` has the body after it, also when a block comes next.
+    ["if a().b { c }\n{ d }", "if !(a().b) { c }\n{ d }"],
+    // Raw text is a whole value, so the body follows it.
+    ['if a < r#"b"# { c }', 'if !(a < r#"b"#) { c }'],
+    ['while a != r##"b"## { return !c }', 'while a != r##"b"## { return c }'],
+    // With `r#` before it, a keyword is a name.
+    ["if a.r#match { c }", "if !(a.r#match) { c }"],
+    ["if !a.r#try { c }", "if a.r#try { c }"],
+    ["while r#match { return !c }", "while r#match { return c }"],
     // A method can have the name of a keyword.
     ["if a.match(b) { c }", "if !(a.match(b)) { c }"],
     // A closure without parameters.
@@ -184,6 +197,9 @@ describe("the errors for Blood code", () => {
     // So do all branches of an `if` or a `match` that gives a value.
     expect(marked("if a != if b { c } else if d { e } else { f } { g }")).toBe(
       `if ${mark(0, `a != if ${mark(1, "b")} { c } else if ${mark(2, "d")} { e } else { f }`)} { g }`,
+    );
+    expect(marked("let f = !if a { b } else { c }")).toBe(
+      `let f = ${mark(0, `!if ${mark(1, "a")} { b } else { c }`)}`,
     );
     expect(marked("let f = a == match b { c => d }")).toBe(
       `let f = ${mark(0, "a == match b { c => d }")}`,

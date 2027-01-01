@@ -56,7 +56,7 @@ const endOfString = (source: string, at: number): number | undefined => {
 const BLANK = /(?:\s|\/\/[^\n]*)*/y;
 const STRING = /b?(?:r#*)?"/y;
 const PLAIN =
-  /'(?:\\(?:u\{[^}]*\}|x[0-9a-fA-F]{2}|.)|[^\\'])'|[\p{L}_][\p{L}\p{N}_]*|\d[\w]*(?:\.\d[\w]*)?|[=!]=|<=|>=|&&|\|\||=>|->|\?\?|\.\.=?|[-+*/%&|^]=|[^]/uy;
+  /'(?:\\(?:u\{[^}]*\}|x[0-9a-fA-F]{2}|.)|[^\\'])'|r#[\p{L}_][\p{L}\p{N}_]*|[\p{L}_][\p{L}\p{N}_]*|\d[\w]*(?:\.\d[\w]*)?|[=!]=|<=|>=|&&|\|\||=>|->|\?\?|\.\.=?|[-+*/%&|^]=|[^]/uy;
 const matchAt = (pattern: RegExp, source: string, at: number) => {
   pattern.lastIndex = at;
   return pattern.exec(source)?.[0];
@@ -184,7 +184,7 @@ export const errorsInBlood = (
   const endsValue = (at: number) => {
     const text = textAt(at);
     return (
-      /[\p{L}\p{N}_)\]}"'?]$/u.test(text) &&
+      (/^b?r#+"/.test(text) || /[\p{L}\p{N}_)\]}"'?]$/u.test(text)) &&
       !ENDS.has(text) &&
       !JOINS.has(text) &&
       text !== "try"
@@ -243,6 +243,21 @@ export const errorsInBlood = (
       here = (other ?? here) - 1;
     }
   };
+  // Whether the name that ends at `at` is the pattern after an `is`, as in `x is .Quota` and `x is a.Limit.Quota`.
+  const followsIs = (at: number) => {
+    let first = at;
+    while (
+      textAt(first - 1) === "." &&
+      WORD.test(textAt(first - 2)) &&
+      textAt(first - 2) !== "is"
+    ) {
+      first -= 2;
+    }
+    return (
+      textAt(first - 1) === "is" ||
+      (textAt(first - 1) === "." && textAt(first - 2) === "is")
+    );
+  };
   // The last token of what stands between the `if`, `while` or `match` at `at` and its body. A pattern such as
   // `.Quota { reset }` belongs to it, and then the condition goes on or its body follows.
   const endOfHeader = (at: number) => {
@@ -255,7 +270,7 @@ export const errorsInBlood = (
         endsValue(here) &&
         !(
           close !== undefined &&
-          /^\p{Lu}/u.test(textAt(here)) &&
+          followsIs(here) &&
           /^(?:\{|&&|\|\||=>)$/.test(textAt(close + 1))
         )
       ) {
@@ -281,7 +296,7 @@ export const errorsInBlood = (
   const endOfNegated = (at: number) => {
     let here = at + 1;
     while (textAt(here) === "!") here += 1;
-    here = pairs.get(here) ?? here;
+    here = endOfBranches(here) ?? pairs.get(here) ?? here;
     for (;;) {
       const next = textAt(here + 1);
       if (next === ".") here += 2;
