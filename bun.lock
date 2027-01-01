@@ -10,7 +10,7 @@
         "@effect/vitest": "4.2.2",
         "@types/bun": "1.5.0",
         "effect": "4.2.2",
-        "effect-config": "github:MaxFabian25/effect-config#536eb8338818ecf0bf044beff8130aae07c5e504",
+        "effect-config": "github:MaxFabian25/effect-config#941495c582b82a35699dda8dfcf6b1ff7979bc64",
         "vite-plus": "1.12.0",
       },
     },
@@ -296,7 +296,7 @@
 
     "effect": ["effect@4.2.2", "", {}, "sha512-iYBilUlMJY+NaRfUTB9XmljxG4Dm/q7NDTo6CP5qocYvB91+3XzcFtJnVxKHqU09HZ509TxPtQegXad6Uqnrpg=="],
 
-    "effect-config": ["effect-config@github:MaxFabian25/effect-config#536eb83", { "dependencies": { "@effect/tsgo": "0.79.0", "@oxlint/plugins": "1.98.0", "oxlint": "1.98.0", "oxlint-tsgolint": "7.1.2000", "typescript": "7.1.2" }, "peerDependencies": { "@effect/vitest": "^4.2.2", "effect": "^4.2.2" }, "optionalPeers": ["@effect/vitest"], "hasInstallScript": true, "bin": { "effect-config": "./dist/bin.js", "effect-doctor": "./dist/bin.js", "effect-boundaries": "./dist/module-boundaries-bin.js", "effect-test": "./dist/run-tests.js", "effect-tsgo": "./dist/effect-tsgo.js" } }, "MaxFabian25-effect-config-536eb83", "sha512-ibJ9RWSvXC51uo/1LTW8k/Zso5P0FW7/EXQMcwfT1mILbkInThNjQQJOkjHF5FMaOmQzmR8Lo1pntK4U4JW9Ig=="],
+    "effect-config": ["effect-config@github:MaxFabian25/effect-config#941495c", { "dependencies": { "@effect/tsgo": "0.79.0", "@oxlint/plugins": "1.98.0", "oxlint": "1.98.0", "oxlint-tsgolint": "7.1.2000", "typescript": "7.1.2" }, "peerDependencies": { "@effect/vitest": "^4.2.2", "effect": "^4.2.2" }, "optionalPeers": ["@effect/vitest"], "hasInstallScript": true, "bin": { "effect-config": "./dist/bin.js", "effect-doctor": "./dist/bin.js", "effect-boundaries": "./dist/module-boundaries-bin.js", "effect-test": "./dist/run-tests.js", "effect-tsgo": "./dist/effect-tsgo.js" } }, "MaxFabian25-effect-config-941495c", "sha512-NkuajcCaXMqaIwkfww2mBB+fOUlJszxO0UEASUF1nhG95uZg/anYyNk0B5JW8MeYHw7DQVqCR3qsShs6gU3BzA=="],
 
     "es-module-lexer": ["es-module-lexer@2.3.2", "", {}, "sha512-poHGpORABojJJucnV9KbOavETW8lBVnphkW77ER5/BQ5Fz7oXSoCNek7IH3vR5nRjdsEz926ibFYX8KtLQmdyw=="],
 
