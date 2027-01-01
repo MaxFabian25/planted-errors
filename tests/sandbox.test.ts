@@ -507,15 +507,114 @@ describe("a run in the sandbox", () => {
   );
 });
 
-describe("without a sandbox to run in", () => {
-  // Holds the programs that the tool starts, except bwrap.
-  const path_ = () => {
-    const bin = path.join(base, "bin");
-    fs.mkdirSync(bin);
-    fs.symlinkSync(Bun.which("cp") ?? "", path.join(bin, "cp"));
-    return bin;
+// Makes a folder for PATH with the programs that the tool starts, except bwrap.
+const path_ = () => {
+  const bin = path.join(base, "bin");
+  fs.mkdirSync(bin);
+  fs.symlinkSync(Bun.which("cp") ?? "", path.join(bin, "cp"));
+  return bin;
+};
+
+// Makes such a folder with a bwrap that knows no overlay, as before 0.11.
+const withoutOverlay = () => {
+  const PATH = path_();
+  fs.writeFileSync(
+    path.join(PATH, "bwrap"),
+    `#!/bin/sh\nfor a in "$@"; do [ "$a" = --overlay ] && exit 1; done\nexec ${Bun.which("bwrap") ?? "bwrap"} "$@"\n`,
+    { mode: 0o755 },
+  );
+  return PATH;
+};
+
+describe("the packages in a copy", () => {
+  const PACKAGES = [
+    "node_modules/dep/index.js",
+    "node_modules/.bun/deep@1.0.0/node_modules/deep/index.js",
+    "node_modules/.pnpm/deep@1.0.0/node_modules/deep/index.js",
+  ];
+  const CACHES = [
+    "node_modules/.cache/state",
+    "node_modules/dep/node_modules/.vite/state",
+  ];
+
+  // Runs a test that changes each of those files in its copy. Before that, it fails unless the original of a package file
+  // has this number of names. A linked copy is the second one.
+  const change = (
+    names: 1 | 2,
+    options: ReadonlyArray<string> = [],
+    env: Readonly<Record<string, string>> = {},
+  ) => {
+    const files = [...PACKAGES, ...CACHES];
+    for (const file of files) {
+      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+      fs.writeFileSync(path.join(root, file), "original", { mode: 0o644 });
+    }
+    fs.writeFileSync(
+      path.join(base, "plants.json"),
+      JSON.stringify([
+        ["another value", "value = 1", "value = 2"],
+        ["another package", "original", "planted", PACKAGES[0]],
+      ]),
+    );
+    const run = plant(
+      `  const names = (file: string) => fs.statSync(${JSON.stringify(root)} + "/" + file).nlink;
+  expect(${JSON.stringify(PACKAGES)}.map(names)).toEqual([${names}, ${names}, ${names}]);
+  expect(["value.ts", ...${JSON.stringify(CACHES)}].map(names)).toEqual([1, 1, 1]);
+  for (const file of ${JSON.stringify(files)}) {
+    expect(fs.readFileSync(file, "utf8")).toBe("original");
+    fs.appendFileSync(file, " changed");
+    fs.chmodSync(file, 0o600);
+  }
+  fs.rmSync("node_modules/dep", { recursive: true });`,
+      options,
+      env,
+    );
+    expect([run.status, run.lines], run.error).toEqual([
+      0,
+      [
+        "CAUGHT another value: holds [AssertionError] failed",
+        "CAUGHT another package: holds [AssertionError] failed",
+        "2 of 2 plants caught",
+      ],
+    ]);
+    for (const file of files) {
+      const original = path.join(root, file);
+      expect(fs.readFileSync(original, "utf8")).toBe("original");
+      expect(fs.statSync(original).mode & 0o777).toBe(0o644);
+      expect(fs.statSync(original).nlink).toBe(1);
+    }
   };
 
+  (overlays ? linux : test.skip)(
+    "are links where an overlay protects them, and caches are not",
+    () => {
+      change(2);
+    },
+  );
+
+  (overlays ? linux : test.skip)(
+    "are full copies on another disk than the originals",
+    () => {
+      // A folder in memory, so on a disk of its own.
+      const TMPDIR = fs.mkdtempSync("/dev/shm/plant-box-");
+      try {
+        change(1, [], { TMPDIR });
+      } finally {
+        deleteFolder(TMPDIR);
+      }
+    },
+  );
+
+  linux("are full copies without an overlay", () => {
+    change(1, [], { PATH: withoutOverlay() });
+  });
+
+  linux("are full copies without a sandbox", () => {
+    change(1, ["--no-sandbox"]);
+  });
+});
+
+describe("without a sandbox to run in", () => {
   linux("a missing bwrap stops the tool, and --no-sandbox runs", () => {
     const PATH = path_();
     const run = plant("", [], { PATH });
@@ -587,12 +686,7 @@ exec ${Bun.which("bwrap") ?? "bwrap"} "$@"
   );
 
   linux("a bwrap that can't mount an overlay runs on full copies", () => {
-    const PATH = path_();
-    fs.writeFileSync(
-      path.join(PATH, "bwrap"),
-      `#!/bin/sh\nfor a in "$@"; do [ "$a" = --overlay ] && exit 1; done\nexec ${Bun.which("bwrap") ?? "bwrap"} "$@"\n`,
-      { mode: 0o755 },
-    );
+    const PATH = withoutOverlay();
     const socket = gitSocket();
     using _ = Bun.listen({ unix: socket, socket: { data() {} } });
     // Without overlays, no Unix socket is open to it, so it can't reach this one.

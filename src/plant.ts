@@ -1179,17 +1179,39 @@ const copyEntry = (
   );
 };
 
+// Folders in node_modules that hold packages although their name starts with a dot. The other ones hold caches, and
+// programs rewrite those in place.
+const PACKAGE_STORES = new Set([".bun", ".pnpm"]);
+
+// Whether a folder, as a path from ROOT, holds files of installed packages. Installers replace such a file and don't
+// rewrite it.
+const holdsPackages = (folder: string) => {
+  const names = folder.split(path.sep);
+  return (
+    names.includes("node_modules") &&
+    names.every(
+      (name, index) =>
+        names[index - 1] !== "node_modules" ||
+        !name.startsWith(".") ||
+        PACKAGE_STORES.has(name),
+    )
+  );
+};
+
 // How often a large copy gives way to the event loop so SIGTERM/SIGINT interrupt it within a fraction of a second.
 const COPY_YIELD_MS = 15;
 
-// Copies a folder and yields between files, so that signals stop large copies promptly.
+// Copies a folder and yields between files, so that signals stop large copies promptly. With `linkPackages`, the files of
+// installed packages are hard links to the originals where the system allows it, so nothing may write to the copy.
 const copyTree = Effect.fnUntraced(function* (
   from: string,
   to: string,
   leftOut: ReadonlySet<string>,
   realRoot: string,
+  linkPackages: boolean,
 ) {
   const pending: Array<readonly [string, string]> = [[from, to]];
+  let canLink = linkPackages;
   let lastYield = performance.now();
   for (;;) {
     const next = pending.pop();
@@ -1206,6 +1228,7 @@ const copyTree = Effect.fnUntraced(function* (
       yield* Effect.yieldNow;
       lastYield = performance.now();
     }
+    const packages = holdsPackages(path.relative(from, dirFrom));
     let index = 0;
     while (index < entries.length) {
       yield* Effect.try({
@@ -1214,7 +1237,27 @@ const copyTree = Effect.fnUntraced(function* (
             const entry = entries[index];
             index += 1;
             if (entry === undefined) break;
-            const child = copyEntry(dirFrom, dirTo, entry, leftOut, realRoot);
+            let linked = false;
+            if (
+              canLink &&
+              packages &&
+              entry.isFile() &&
+              !leftOut.has(entry.name)
+            ) {
+              try {
+                fs.linkSync(
+                  path.join(dirFrom, entry.name),
+                  path.join(dirTo, entry.name),
+                );
+                linked = true;
+              } catch {
+                // Another file system refuses every link, so the rest is copied without a try.
+                canLink = false;
+              }
+            }
+            const child = linked
+              ? undefined
+              : copyEntry(dirFrom, dirTo, entry, leftOut, realRoot);
             if (child !== undefined) pending.push(child);
             if (performance.now() - lastYield >= COPY_YIELD_MS) break;
           }
@@ -1280,7 +1323,7 @@ export const cloneSnapshot = Effect.fnUntraced(function* (
     try: () => fs.realpathSync(snapshot),
     catch: (error) => new PlantError({ message: message(error) }),
   });
-  yield* copyTree(realSnapshot, to, new Set(), realSnapshot);
+  yield* copyTree(realSnapshot, to, new Set(), realSnapshot, false);
 });
 
 // The file that takes the planted text: one of the copy, or for an overlay a new one in the folder that holds the copy's
@@ -1835,7 +1878,8 @@ const openBench = Effect.fnUntraced(function* (
   const leftOut = new Set(
     LEFT_OUT.filter((name) => !(keepGit && name === ".git")),
   );
-  yield* copyTree(root, bench.snapshot, leftOut, root);
+  // With an overlay, a run writes beside the snapshot and never to it.
+  yield* copyTree(root, bench.snapshot, leftOut, root, sandbox.overlay);
   const missing = [bench.folder, ...needed].find(
     (file) =>
       !fs.existsSync(path.join(bench.snapshot, path.relative(root, file))),
