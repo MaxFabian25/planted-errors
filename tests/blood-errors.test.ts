@@ -58,12 +58,81 @@ describe("the errors for Blood code", () => {
     ["if x is .Quota { .. } { c }", "if !(x is .Quota { .. }) { c }"],
     // A loop that never ends would only run into the time limit.
     ["while a && b != c { d }"],
+    ["while { let a = b; a == c } { d }"],
+    ["while a == try { b } catch { c => d } { e }"],
     // The bracket ends the condition of a comprehension.
     ["let f = [x for x in y if a]", "let f = [x for x in y if !(a)]"],
     [
       "let f = [x for x in y if a(x) == b]",
       "let f = [x for x in y if a(x) != b]",
     ],
+    [
+      "let f = [x for x in y\n if a { b }]",
+      "let f = [x for x in y\n if !(a { b })]",
+    ],
+    // Without a `for`, the `if` on a new line is the next entry of a list.
+    [
+      "let f = [a\n if b { a } else { false }]",
+      "let f = [a\n if !(b) { a } else { false }]",
+    ],
+    // Blocks and closures in the condition belong to it, whatever follows them.
+    [
+      "let f = [x for x in xs if ys.any { y => y == x }]",
+      "let f = [x for x in xs if !(ys.any { y => y == x })]",
+      "let f = [x for x in xs if ys.any { y => y != x }]",
+    ],
+    [
+      "let f = [x for x in xs if ys.map { y => y.a }.contains(x)]",
+      "let f = [x for x in xs if !(ys.map { y => y.a }.contains(x))]",
+    ],
+    [
+      "let f = [x for x in xs if if x { a } else { b }]",
+      "let f = [x for x in xs if !(if x { a } else { b })]",
+      "let f = [x for x in xs if if !(x) { a } else { b }]",
+    ],
+    [
+      "let f = [if x { a } else { b } for x in xs]",
+      "let f = [if !(x) { a } else { b } for x in xs]",
+    ],
+    [
+      "let f = [x for x in if a { b } else { c }]",
+      "let f = [x for x in if !(a) { b } else { c }]",
+    ],
+    [
+      "let f = [x for x in y[0] if (a) < z.count { b => b }]",
+      "let f = [x for x in y[0] if !((a) < z.count { b => b })]",
+    ],
+    // A name from a branch stays in that branch, so the condition can turn round.
+    [
+      "let f = [x for x in xs if if x is .A { a } { a } else { b }]",
+      "let f = [x for x in xs if !(if x is .A { a } { a } else { b })]",
+    ],
+    [
+      "let f = [x for x in xs if if x is .A { a } else if x is .B { b } else { c }]",
+      "let f = [x for x in xs if !(if x is .A { a } else if x is .B { b } else { c })]",
+      "let f = [x for x in xs if if !(x is .A) { a } else if x is .B { b } else { c }]",
+      "let f = [x for x in xs if if x is .A { a } else if !(x is .B) { b } else { c }]",
+    ],
+    [
+      "let f = [x for x in xs if match x is .A { true => b, _ => c }]",
+      "let f = [x for x in xs if !(match x is .A { true => b, _ => c })]",
+    ],
+    ["let f = [v for x in xs if x is .Some(v)]"],
+    [
+      "let f = [v for x in xs if a.match(b) && x is .Some(v) && c.d { e => e }]",
+    ],
+    // A pattern keeps its fields, also with a lowercase name or a path.
+    ["if x is .first { .. } { c }", "if !(x is .first { .. }) { c }"],
+    ["if x is a.B.first { .. } { c }", "if !(x is a.B.first { .. }) { c }"],
+    ["if x is .first { b } && b { c }"],
+    // Raw text is a whole value, so the body follows it.
+    ['if a < r#"b"# { c }', 'if !(a < r#"b"#) { c }'],
+    ['while a != r##"b"## { return !c }', 'while a != r##"b"## { return c }'],
+    // With `r#` before it, a keyword is a name.
+    ["if a.r#match { c }", "if !(a.r#match) { c }"],
+    ["while r#match { return !c }", "while r#match { return c }"],
+    // A method can have the name of a keyword.
+    ["if a.match(b) { c }", "if !(a.match(b)) { c }"],
     // A closure without parameters.
     ["let f = || a"],
     ["let f = a <= b"],
@@ -130,6 +199,42 @@ describe("the errors for Blood code", () => {
     expect(marked("let f = a +\nb == c")).toBe(
       `let f = ${mark(0, "a +\nb == c")}`,
     );
+    // A closure after a call belongs to the call. The body of a `match` looks the same and doesn't.
+    expect(marked("let f = a == b.count { c => c }")).toBe(
+      `let f = ${mark(0, "a == b.count { c => c }")}`,
+    );
+    expect(marked("let f = !a.map { b => b }.has(c)")).toBe(
+      `let f = ${mark(0, "!a.map { b => b }.has(c)")}`,
+    );
+    expect(marked("let f = !a { => b }")).toBe(
+      `let f = ${mark(0, "!a { => b }")}`,
+    );
+    expect(marked("let f = !a\n{ b => c }")).toBe(
+      `let f = ${mark(0, "!a")}\n{ b => c }`,
+    );
+    expect(marked("let f = !a\n(b)")).toBe(`let f = ${mark(0, "!a")}\n(b)`);
+    expect(marked("match a == b { c => d }")).toBe(
+      `match ${mark(0, "a == b")} { c => d }`,
+    );
+    expect(marked("match !a { b => c }")).toBe(
+      `match ${mark(0, "!a")} { b => c }`,
+    );
+    expect(marked("if !a { b.each { c => c } }")).toBe(
+      `if ${mark(0, "!a")} { b.each { c => c } }`,
+    );
+    // The arms of an inner `match` or `catch` aren't those of the outer `match`.
+    for (const inner of [
+      "match a { true => a, _ => b }",
+      "try { if a { fail Choice.second }; b } catch { _ => b }",
+    ]) {
+      const source = `match ${inner} &&\n!b { true => b, _ => a }`;
+      expect(
+        markedSources(
+          new Map([["a.blood", source]]),
+          errors(source, new Set([2])),
+        ).get("a.blood"),
+      ).toBe(`match ${inner} &&\n${mark(0, "!b")} { true => b, _ => a }`);
+    }
     // Blood allows no code with effects there.
     expect(marked("match a { b if !c => 1 }")).toBeUndefined();
   });

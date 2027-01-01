@@ -185,13 +185,38 @@ export const errorsInBlood = (
     /^\p{Lu}/u.test(textAt(at - 1)) &&
     WORD.test(textAt(at + 1)) &&
     textAt(at + 2) === ":";
+  // The `{` of the arms of each `match`, which look like a closure.
+  const arms = new Set<number>();
+  const hasArrow = (at: number) =>
+    textAt(at) === "{" && atTop(at + 1, pairs.get(at) ?? at).includes("=>");
+  const keywordAt = (at: number, word: string) =>
+    textAt(at) === word && !/^[.#]$/.test(textAt(at - 1));
+  // The `{` of the arms of the `match` at `at`.
+  const armsOf = (at: number) => {
+    let here = at + 1;
+    let nested = 0;
+    while (here < tokens.length) {
+      if (keywordAt(here, "match")) nested += 1;
+      if (hasArrow(here) && !keywordAt(here - 1, "catch")) {
+        if (nested === 0) break;
+        nested -= 1;
+      }
+      const end = pairs.get(here) ?? here;
+      if (end < here) break;
+      here = end + 1;
+    }
+    return here;
+  };
+  // Whether a `{` starts a closure for the call before it, as in `xs.any { x => x > 1 }`.
+  const isClosure = (at: number) =>
+    tokens[at]?.opensLine === false && !arms.has(at) && hasArrow(at);
   // The last token of the operand after the operator at `at`.
   const endOfRight = (at: number, stops: ReadonlySet<string>) => {
     let here = at;
     while (here + 1 < tokens.length) {
       const next = textAt(here + 1);
       if (
-        (next === "{" && !isValue(here + 1)) ||
+        (next === "{" && !isValue(here + 1) && !isClosure(here + 1)) ||
         /^[)\]}]$/.test(next) ||
         ENDS.has(next) ||
         stops.has(next) ||
@@ -203,13 +228,30 @@ export const errorsInBlood = (
     }
     return here;
   };
+  // A list can also hold an `if` on a new line. A filter follows the comprehension's `for`.
+  const endOfFilter = (at: number) => {
+    const before = textAt(at - 1);
+    const endsValue =
+      /^b?r#+"/.test(before) || /[\p{L}\p{N}_)\]}"'?]$/u.test(before);
+    if (!endsValue || ENDS.has(before)) return undefined;
+    let here = at - 1;
+    let hasFor = false;
+    while (here >= 0) {
+      const other = pairs.get(here) ?? here;
+      if (other > here) {
+        return hasFor && textAt(here) === "[" ? other - 1 : undefined;
+      }
+      if (keywordAt(here, "for")) hasFor = true;
+      here = other - 1;
+    }
+    return undefined;
+  };
   // The last token of the condition after the `if` or `while` at `at`. A pattern such as `.Quota { reset }` belongs to it,
   // and then the condition goes on or its body follows.
   const endOfHeader = (at: number) => {
     let here = at;
     while (here + 1 < tokens.length && textAt(here + 1) !== "=>") {
       const close = pairs.get(here + 1);
-      // The `if` of `[x for x in xs if a]` ends with its bracket.
       if (close !== undefined && close <= here) break;
       if (
         textAt(here + 1) === "{" &&
@@ -221,6 +263,13 @@ export const errorsInBlood = (
     }
     return here;
   };
+  // The last token of the body of the `if` or `match` at `at`, or none when another token stands there.
+  const endOfBody = (at: number) => {
+    const text = textAt(at);
+    if (/^[.#]$/.test(textAt(at - 1))) return undefined;
+    if (text === "match") return pairs.get(armsOf(at));
+    return text === "if" ? pairs.get(endOfHeader(at) + 1) : undefined;
+  };
   // The last token of what a `!` at `at` turns round.
   const endOfNegated = (at: number) => {
     let here = at + 1;
@@ -230,8 +279,9 @@ export const errorsInBlood = (
       const next = textAt(here + 1);
       if (next === ".") here += 2;
       else if (
-        (next === "(" || next === "[") &&
-        tokens[here + 1]?.opensLine !== true
+        ((next === "(" || next === "[") &&
+          tokens[here + 1]?.opensLine !== true) ||
+        isClosure(here + 1)
       ) {
         here = pairs.get(here + 1) ?? here + 1;
       } else if (next === "?") here += 1;
@@ -242,6 +292,12 @@ export const errorsInBlood = (
   // whole condition does, so Blood refuses the condition the other way round.
   const names = (from: number, to: number) => {
     for (let at = from; at <= to; at += 1) {
+      // A name from the condition of an `if` with a value holds only in its body.
+      const body = endOfBody(at) ?? at;
+      if (body > at && body <= to) {
+        at = body;
+        continue;
+      }
       const end = pairs.get(at);
       if (end !== undefined && end > at) {
         // A name from inside a call or a closure ends there. Only plain parentheses pass it on.
@@ -386,9 +442,11 @@ export const errorsInBlood = (
       // An error in the condition of a loop could keep it running until the time limit.
       at = endOfHeader(at);
     } else if (text === "if" && isKeyword) {
-      const to = endOfHeader(at);
+      const to = endOfFilter(at) ?? endOfHeader(at);
       if (textAt(to + 1) === "=>") endOfGuard = to;
       condition(at + 1, to);
+    } else if (text === "match" && isKeyword) {
+      arms.add(armsOf(at));
     } else if (text in SWAPS) {
       swap(at, token);
     } else if (text === "!") {
