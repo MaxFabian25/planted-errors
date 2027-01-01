@@ -64,6 +64,38 @@ describe("the errors for Blood code", () => {
       "let f = [x for x in y if a(x) == b]",
       "let f = [x for x in y if a(x) != b]",
     ],
+    // Blocks and closures in the condition belong to it, whatever follows them.
+    [
+      "let f = [x for x in xs if ys.any { y => y == x }]",
+      "let f = [x for x in xs if !(ys.any { y => y == x })]",
+      "let f = [x for x in xs if ys.any { y => y != x }]",
+    ],
+    [
+      "let f = [x for x in xs if ys.map { y => y.a }.contains(x)]",
+      "let f = [x for x in xs if !(ys.map { y => y.a }.contains(x))]",
+    ],
+    [
+      "let f = [x for x in xs if if x { a } else { b }]",
+      "let f = [x for x in xs if !(if x { a } else { b })]",
+      "let f = [x for x in xs if if !(x) { a } else { b }]",
+    ],
+    [
+      "let f = [if x { a } else { b } for x in xs]",
+      "let f = [if !(x) { a } else { b } for x in xs]",
+    ],
+    [
+      "let f = [x for x in if a { b } else { c }]",
+      "let f = [x for x in if !(a) { b } else { c }]",
+    ],
+    [
+      "if a > if b { c } else { d } { e }",
+      "if !(a > if b { c } else { d }) { e }",
+      "if a > if !(b) { c } else { d } { e }",
+    ],
+    [
+      "if a > match b { c => d } { e }",
+      "if !(a > match b { c => d }) { e }",
+    ],
     // A closure without parameters.
     ["let f = || a"],
     ["let f = a <= b"],
@@ -129,6 +161,31 @@ describe("the errors for Blood code", () => {
     // A line that ends with an operator goes on in the next one.
     expect(marked("let f = a +\nb == c")).toBe(
       `let f = ${mark(0, "a +\nb == c")}`,
+    );
+    // A closure after a call belongs to the call. The body of a `match` looks the same and doesn't.
+    expect(marked("let f = a == b.count { c => c }")).toBe(
+      `let f = ${mark(0, "a == b.count { c => c }")}`,
+    );
+    expect(marked("let f = !a.map { b => b }.has(c)")).toBe(
+      `let f = ${mark(0, "!a.map { b => b }.has(c)")}`,
+    );
+    // So do all branches of an `if` or a `match` that gives a value.
+    expect(
+      marked("if a != if b { c } else if d { e } else { f } { g }"),
+    ).toBe(
+      `if ${mark(0, `a != if ${mark(1, "b")} { c } else if ${mark(2, "d")} { e } else { f }`)} { g }`,
+    );
+    expect(marked("let f = a == match b { c => d }")).toBe(
+      `let f = ${mark(0, "a == match b { c => d }")}`,
+    );
+    expect(marked("match a == b { c => d }")).toBe(
+      `match ${mark(0, "a == b")} { c => d }`,
+    );
+    expect(marked("match !a { b => c }")).toBe(
+      `match ${mark(0, "!a")} { b => c }`,
+    );
+    expect(marked("if !a { b.each { c => c } }")).toBe(
+      `if ${mark(0, "!a")} { b.each { c => c } }`,
     );
     // Blood allows no code with effects there.
     expect(marked("match a { b if !c => 1 }")).toBeUndefined();
