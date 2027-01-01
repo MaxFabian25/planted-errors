@@ -3459,6 +3459,39 @@ describe("multi-file isolation and copy-on-write snapshots", () => {
     }
   });
 
+  test.skipIf(process.platform !== "darwin")(
+    "macOS clones a folder with one call, and a refused call leaves a full copy",
+    async () => {
+      const snap = path.join(base, "snap");
+      fs.mkdirSync(path.join(snap, "sub"), { recursive: true });
+      fs.writeFileSync(path.join(snap, "sub/tool"), "original\n", {
+        mode: 0o755,
+      });
+      fs.symlinkSync("sub/tool", path.join(snap, "alias"));
+      const taken = path.join(base, "taken");
+      fs.mkdirSync(taken);
+      fs.writeFileSync(path.join(taken, "old"), "");
+
+      for (const [dest, supported] of [
+        [path.join(base, "free é"), true],
+        // macOS clones a folder only to a new path.
+        [taken, false],
+      ] as const) {
+        const cowState = { supported: true };
+        await Effect.runPromise(cloneSnapshot(snap, dest, cowState));
+        expect(cowState).toEqual({ supported });
+        expect(fs.readdirSync(dest).sort()).toEqual(["alias", "sub"]);
+        expect(fs.readlinkSync(path.join(dest, "alias"))).toBe("sub/tool");
+        expect(fs.readFileSync(path.join(dest, "sub/tool"), "utf8")).toBe(
+          "original\n",
+        );
+        expect(fs.statSync(path.join(dest, "sub/tool")).mode & 0o777).toBe(
+          0o755,
+        );
+      }
+    },
+  );
+
   unix(
     "cloneSnapshot fallback and plant accept internal relative symlinks when TMPDIR traverses a symlink",
     async () => {
