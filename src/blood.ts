@@ -206,8 +206,7 @@ export const errorsInBlood = (
     ) {
       return false;
     }
-    const close = pairs.get(at) ?? at;
-    return atTop(at + 1, close - 1).includes("=>");
+    return atTop(at + 1, pairs.get(at) ?? at).includes("=>");
   };
   // The last token of the operand after the operator at `at`.
   const endOfRight = (at: number, stops: ReadonlySet<string>) => {
@@ -275,8 +274,8 @@ export const errorsInBlood = (
     const body = endOfHeader(at) + 1;
     const end = pairs.get(body);
     if (end === undefined || end < body) return undefined;
-    if (text === "match" || textAt(end + 1) !== "else") return end;
-    return endOfBranches(end + 2) ?? pairs.get(end + 2) ?? end;
+    if (textAt(end + 1) !== "else") return end;
+    return endOfBranches(end + 2) ?? pairs.get(end + 2);
   };
   // The last token of what a `!` at `at` turns round.
   const endOfNegated = (at: number) => {

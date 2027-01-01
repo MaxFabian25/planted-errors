@@ -95,6 +95,12 @@ describe("the errors for Blood code", () => {
       "if a > if !(b) { c } else { d } { e }",
     ],
     ["if a > match b { c => d } { e }", "if !(a > match b { c => d }) { e }"],
+    [
+      "let f = [x for x in y[0] if (a) < z.count { b => b }]",
+      "let f = [x for x in y[0] if !((a) < z.count { b => b })]",
+    ],
+    // A method can have the name of a keyword.
+    ["if a.match(b) { c }", "if !(a.match(b)) { c }"],
     // A closure without parameters.
     ["let f = || a"],
     ["let f = a <= b"],
@@ -168,6 +174,13 @@ describe("the errors for Blood code", () => {
     expect(marked("let f = !a.map { b => b }.has(c)")).toBe(
       `let f = ${mark(0, "!a.map { b => b }.has(c)")}`,
     );
+    expect(marked("let f = !a { => b }")).toBe(
+      `let f = ${mark(0, "!a { => b }")}`,
+    );
+    expect(marked("let f = !a\n{ b => c }")).toBe(
+      `let f = ${mark(0, "!a")}\n{ b => c }`,
+    );
+    expect(marked("let f = !a\n(b)")).toBe(`let f = ${mark(0, "!a")}\n(b)`);
     // So do all branches of an `if` or a `match` that gives a value.
     expect(marked("if a != if b { c } else if d { e } else { f } { g }")).toBe(
       `if ${mark(0, `a != if ${mark(1, "b")} { c } else if ${mark(2, "d")} { e } else { f }`)} { g }`,
