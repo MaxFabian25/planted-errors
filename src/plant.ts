@@ -1,4 +1,5 @@
 #!/usr/bin/env -S bun --no-env-file
+import { dlopen } from "bun:ffi";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -1276,10 +1277,40 @@ export interface CowState {
   supported: boolean;
 }
 
-const cowCommand = (snapshot: string, to: string) =>
-  process.platform === "darwin"
-    ? (["cp", "-cR", snapshot, to] as const)
-    : (["cp", "-a", "--reflink=always", snapshot, to] as const);
+// Clones a folder with one call on macOS, and says whether the system did. `cp -cR` makes a call for each file, which takes
+// ten times as long. Apple advises against the call for folders, but nothing else uses this one.
+const cloneFolder = (from: string, to: string) =>
+  Effect.try({
+    try: () => {
+      const { symbols } = dlopen("libSystem.B.dylib", {
+        clonefile: { args: ["ptr", "ptr", "u32"], returns: "i32" },
+      });
+      const cString = (file: string) => Buffer.from(`${file}\0`);
+      return symbols.clonefile(cString(from), cString(to), 0) === 0;
+    },
+    catch: (error) => new PlantError({ message: message(error) }),
+  }).pipe(Effect.orElseSucceed(() => false));
+
+// Runs `cp`, which copies no data on Linux where the file system can share it, and says whether it did.
+const reflinkFolder = Effect.fnUntraced(function* (from: string, to: string) {
+  const spawned = yield* Effect.try({
+    try: () =>
+      Bun.spawn(["cp", "-a", "--reflink=always", from, to], {
+        stdout: "ignore",
+        stderr: "ignore",
+      }),
+    catch: (error) => new PlantError({ message: message(error) }),
+  });
+  const exitCode = yield* Effect.promise(() => spawned.exited).pipe(
+    Effect.onInterrupt(() =>
+      Effect.promise(() => {
+        spawned.kill("SIGKILL");
+        return spawned.exited;
+      }),
+    ),
+  );
+  return exitCode === 0;
+});
 
 // Clones an already-validated snapshot into an independent copy, using copy-on-write where supported and
 // falling back to a full copy when the filesystem or platform does not support reflinks.
@@ -1292,23 +1323,11 @@ export const cloneSnapshot = Effect.fnUntraced(function* (
     cowState.supported &&
     (process.platform === "darwin" || process.platform === "linux")
   ) {
-    const spawned = yield* Effect.try({
-      try: () =>
-        Bun.spawn([...cowCommand(snapshot, to)], {
-          stdout: "ignore",
-          stderr: "ignore",
-        }),
-      catch: (error) => new PlantError({ message: message(error) }),
-    });
-    const exitCode = yield* Effect.promise(() => spawned.exited).pipe(
-      Effect.onInterrupt(() =>
-        Effect.promise(() => {
-          spawned.kill("SIGKILL");
-          return spawned.exited;
-        }),
-      ),
-    );
-    if (exitCode === 0) {
+    const cloned =
+      process.platform === "darwin"
+        ? yield* cloneFolder(snapshot, to)
+        : yield* reflinkFolder(snapshot, to);
+    if (cloned) {
       return;
     }
     yield* Effect.try({
