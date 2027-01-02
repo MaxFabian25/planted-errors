@@ -1866,11 +1866,16 @@ const openBench = Effect.fnUntraced(function* (
       `Removed ${String(cleaned.removed)} temporary ${cleaned.removed === 1 ? "folder" : "folders"} left behind by earlier runs.\n`,
     );
   }
-  const sandbox = protect
+  const { sandbox, reason } = protect
     ? yield* openSandbox(network).pipe(
-        Effect.mapError(({ message: reason }) => new Halt({ message: reason })),
+        Effect.mapError(({ message }) => new Halt({ message })),
       )
-    : unprotected;
+    : { sandbox: unprotected, reason: "" };
+  if (reason !== "") {
+    yield* stdio.err(
+      `Each run gets a full copy of ${root} and deletes it again, which is slow, because no overlay can be mounted here. ${reason}\n`,
+    );
+  }
   lowerPriority();
   const warning = overload(
     machine.loadAverage(),

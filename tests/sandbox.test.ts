@@ -332,6 +332,32 @@ describe("a run in the sandbox", () => {
     },
   );
 
+  (overlays ? test : test.skip)(
+    "it says why each run gets a full copy when a folder with a mount holds too many folders",
+    () => {
+      const folder = path.join(outside, `sandbox-probe-${String(process.pid)}`);
+      const mount = path.join(folder, "mount");
+      fs.mkdirSync(mount, { recursive: true });
+      try {
+        const calm = plant("", [], {}, withMount(root, mount));
+        expect([calm.status, calm.lines], calm.error).toEqual(CAUGHT);
+        expect(calm.error).not.toContain("full copy");
+        for (let each = 0; each < 1800; each++) {
+          fs.mkdirSync(path.join(folder, String(each)));
+        }
+        const crowded = plant("", [], {}, withMount(root, mount));
+        expect([crowded.status, crowded.lines], crowded.error).toEqual(CAUGHT);
+        expect(crowded.error).toContain(`Each run gets a full copy of ${root}`);
+        expect(crowded.error).toContain(
+          // The folder with the mount gets one too.
+          `${folder} holds a mount and 1801 folders`,
+        );
+      } finally {
+        deleteFolder(folder);
+      }
+    },
+  );
+
   linux(
     "it cuts off each folder that it can, whatever is mounted where",
     () => {

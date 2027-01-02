@@ -224,6 +224,20 @@ export const withHandles = <A>(
 // Writes to the path that it gets, and passes also when that is refused.
 const TRY_TO_WRITE = '(: >"$0") 2>/dev/null; exit 0';
 
+// The folder that needs the most overlays, because something is mounted in it and so each folder in it gets one.
+const mostCut = (command: ReadonlyArray<string>) => {
+  const counts = new Map<string, number>();
+  for (const [index, option] of command.entries()) {
+    if (option !== "--ro-overlay") continue;
+    const folder = path.dirname(command[index + 1] ?? "/");
+    counts.set(folder, (counts.get(folder) ?? 0) + 1);
+  }
+  const [most] = [...counts].sort(([, a], [, b]) => b - a);
+  return most === undefined
+    ? ""
+    : `. ${most[0]} holds a mount and ${String(most[1])} folders that each need an overlay, more than any other folder.`;
+};
+
 // Why the sandbox can't be used here, or none when it runs a program and keeps it from writing outside.
 const refusal = Effect.fnUntraced(function* (sandbox: Sandbox) {
   const scratchFolder = yield* Effect.acquireRelease(
@@ -258,9 +272,11 @@ const refusal = Effect.fnUntraced(function* (sandbox: Sandbox) {
         }),
       );
       if (done.exitCode !== 0) {
-        return Option.some(
-          `The sandbox doesn't start here: ${done.stderr?.toString().trim() ?? ""}`,
-        );
+        const said = done.stderr?.toString().trim() ?? "";
+        const crowded = said.includes("maximum number of arguments")
+          ? mostCut(command)
+          : "";
+        return Option.some(`The sandbox doesn't start here: ${said}${crowded}`);
       }
       return fs.existsSync(outside)
         ? Option.some(
@@ -299,12 +315,12 @@ const candidates = Effect.fnUntraced(function* (
   return [bwrap(program, network, true), bwrap(program, network, false)];
 });
 
-// The sandbox of this system, once it has run a program here.
+// The sandbox of this system, once it has run a program here, and why an earlier candidate, which copies nothing, can't.
 export const openSandbox = Effect.fnUntraced(function* (network: boolean) {
   let reason = "";
   for (const sandbox of yield* candidates(network)) {
     const refused = yield* refusal(sandbox);
-    if (Option.isNone(refused)) return sandbox;
+    if (Option.isNone(refused)) return { sandbox, reason };
     reason = refused.value;
   }
   return yield* new PlantError({ message: `${reason}\n${WITHOUT}` });
