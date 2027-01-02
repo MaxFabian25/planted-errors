@@ -58,10 +58,10 @@
   "devDependencies": {
     "@babel/parser": "8.1.9",
     "@babel/types": "8.1.8",
-    "@effect/vitest": "4.2.2",
+    "@effect/vitest": "4.2.3",
     "@types/bun": "1.5.0",
-    "effect": "4.2.2",
-    "effect-config": "github:MaxFabian25/effect-config#044d3e5b46dcddec42d318077011a8c236bbcebd",
+    "effect": "4.2.3",
+    "effect-config": "github:MaxFabian25/effect-config#c9092d2db5167a1315ac89b92ba1384397ce2fdc",
     "vite-plus": "1.12.0"
   },
   "overrides": {

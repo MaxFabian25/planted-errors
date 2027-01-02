@@ -22,7 +22,7 @@ jobs:
       contents: write
       issues: write
       pull-requests: read
-    uses: MaxFabian25/effect-config/.github/workflows/effect-verify.yml@044d3e5b46dcddec42d318077011a8c236bbcebd
+    uses: MaxFabian25/effect-config/.github/workflows/effect-verify.yml@c9092d2db5167a1315ac89b92ba1384397ce2fdc
     with:
       runs-on: ubuntu-latest
       timeout-minutes: 15
@@ -91,7 +91,7 @@ jobs:
       actions: read
       contents: write
       issues: write
-    uses: MaxFabian25/effect-config/.github/workflows/main-status.yml@044d3e5b46dcddec42d318077011a8c236bbcebd
+    uses: MaxFabian25/effect-config/.github/workflows/main-status.yml@c9092d2db5167a1315ac89b92ba1384397ce2fdc
     with:
       runs-on: ubuntu-latest
       results: ${{ toJSON(needs) }}
