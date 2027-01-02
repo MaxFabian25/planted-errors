@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { deleteFolder } from "../src/files.ts";
+import { deleteFolder, isUnder, resolved } from "../src/files.ts";
 import { cutOff } from "../src/outside.ts";
 import { splitLines } from "../src/stdio.ts";
 
@@ -327,6 +327,43 @@ describe("a run in the sandbox", () => {
       } finally {
         server.stop(true);
         fs.chmodSync(homes, 0o700);
+        deleteFolder(folder);
+      }
+    },
+  );
+
+  // The probe needs a mount in a tree that cutOff visits.
+  const skippedTree = [
+    "/dev",
+    "/proc",
+    "/run",
+    "/sys",
+    "/tmp",
+    "/usr",
+    resolved(os.tmpdir()),
+  ].some((tree) => isUnder(outside, tree));
+  test.skipIf(!overlays || !canMount || skippedTree)(
+    "it says why each run gets a full copy when a folder with a mount holds too many folders",
+    () => {
+      const folder = path.join(outside, `sandbox-probe-${String(process.pid)}`);
+      const mount = path.join(folder, "mount");
+      fs.mkdirSync(mount, { recursive: true });
+      try {
+        const calm = plant("", [], {}, withMount(root, mount));
+        expect([calm.status, calm.lines], calm.error).toEqual(CAUGHT);
+        expect(calm.error).not.toContain("full copy");
+        for (let each = 0; each < 1800; each++) {
+          fs.mkdirSync(path.join(folder, String(each)));
+        }
+        const crowded = plant("", [], {}, withMount(root, mount));
+        expect([crowded.status, crowded.lines], crowded.error).toEqual(CAUGHT);
+        expect(crowded.error).toContain(`Each run gets a full copy of ${root}`);
+        expect(crowded.error).toContain("maximum number of arguments");
+        expect(crowded.error).toContain(
+          // The folder with the mount gets one too.
+          `${folder} has 1801 folders`,
+        );
+      } finally {
         deleteFolder(folder);
       }
     },
