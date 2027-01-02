@@ -224,7 +224,7 @@ export const withHandles = <A>(
 // Writes to the path that it gets, and passes also when that is refused.
 const TRY_TO_WRITE = '(: >"$0") 2>/dev/null; exit 0';
 
-// The folder that needs the most overlays, because something is mounted in it and so each folder in it gets one.
+// A folder that needs the most overlays. A mount or the temporary folder can split the tree.
 const mostCut = (command: ReadonlyArray<string>) => {
   const counts = new Map<string, number>();
   for (const [index, option] of command.entries()) {
@@ -235,7 +235,7 @@ const mostCut = (command: ReadonlyArray<string>) => {
   const [most] = [...counts].sort(([, a], [, b]) => b - a);
   return most === undefined
     ? ""
-    : `. ${most[0]} holds a mount and ${String(most[1])} folders that each need an overlay, more than any other folder.`;
+    : `. ${most[0]} has ${String(most[1])} folders that each need an overlay.`;
 };
 
 // Why the sandbox can't be used here, or none when it runs a program and keeps it from writing outside.
